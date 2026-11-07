@@ -48,6 +48,30 @@ bool _debug = false; // devWarning(true); // false
 SqfliteIsolate? _isolate;
 final _isolateLock = Lock();
 
+/// Stops the sqflite worker isolate started by the current isolate for the
+/// isolate-based ffi factories.
+///
+/// Use it before a Flutter engine is destroyed (headless/background engines):
+/// the worker otherwise outlives the engine and keeps its isolate group alive.
+/// Close every database first and make sure no call is in flight: a call in
+/// flight when the worker dies never completes. The next database call starts
+/// a new worker.
+///
+/// A worker shared through an `isolatePortServer` (see
+/// [createDatabaseFactoryFfi]) is not stopped, since other isolates may use
+/// it; it is only forgotten by the current isolate.
+///
+/// Not needed for [databaseFactoryFfiNoIsolate].
+Future<void> sqfliteFfiCloseIsolate() async {
+  await _isolateLock.synchronized(() async {
+    final isolate = _isolate;
+    if (isolate != null) {
+      isolate.isolate?.kill();
+      _isolate = null;
+    }
+  });
+}
+
 // ignore: avoid_print
 void _log(Object? object) => print(object);
 
@@ -105,10 +129,14 @@ Future<dynamic> _isolateHandle(
   SqfliteFfiInit? ffiInit,
   SqfliteFfiIsolatePortServer? isolatePortServer,
 ) async {
-  if (_isolate == null) {
-    await _isolateLock.synchronized(() async {
-      _isolate ??= await createIsolate(ffiInit, portServer: isolatePortServer);
-    });
-  }
-  return await _isolate!.handle(methodCall);
+  // Read once: sqfliteFfiCloseIsolate() may reset [_isolate] meanwhile.
+  var isolate =
+      _isolate ??
+      await _isolateLock.synchronized<SqfliteIsolate>(() async {
+        return _isolate ??= await createIsolate(
+          ffiInit,
+          portServer: isolatePortServer,
+        );
+      });
+  return await isolate.handle(methodCall);
 }

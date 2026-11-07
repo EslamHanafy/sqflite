@@ -5,6 +5,8 @@ import 'package:sqflite_common_ffi/src/windows/setup.dart';
 
 import 'database_factory_ffi_io.dart';
 
+export 'database_factory_ffi_io.dart' show sqfliteFfiCloseIsolate;
+
 /// The database factory to use for ffi.
 ///
 /// Check support documentation.

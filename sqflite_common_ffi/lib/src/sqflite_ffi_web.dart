@@ -4,6 +4,8 @@ import 'database_factory_ffi_web.dart';
 import 'isolate.dart';
 import 'sqflite_ffi.dart';
 
+export 'database_factory_ffi_web.dart' show sqfliteFfiCloseIsolate;
+
 /// The database factory to use for ffi.
 ///
 /// Check support documentation.
