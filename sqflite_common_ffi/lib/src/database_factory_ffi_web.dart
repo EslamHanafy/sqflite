@@ -25,3 +25,8 @@ Future<dynamic> ffiMethodCallHandleNoIsolate(FfiMethodCall methodCall) =>
     throw UnsupportedError(
       'ffiMethodCallHandleNoIsolate unsupported on the web',
     );
+
+/// Stops the worker isolate (no-op on the web).
+Future<void> sqfliteFfiCloseIsolate() async {
+  // noop on web
+}

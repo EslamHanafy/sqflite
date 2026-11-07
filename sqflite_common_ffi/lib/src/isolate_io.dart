@@ -38,10 +38,14 @@ abstract class SqfliteFfiIsolatePortServer {
 /// Sqflite isolate.
 class SqfliteIsolate {
   /// Sqflite isolate.
-  SqfliteIsolate({required this.sendPort});
+  SqfliteIsolate({required this.sendPort, this.isolate});
 
   /// Our send port.
   final SendPort sendPort;
+
+  /// The worker isolate, when spawned by this isolate and not shared through a
+  /// [SqfliteFfiIsolatePortServer]; null otherwise.
+  final Isolate? isolate;
 
   /// Checks that the isolate behind [sendPort] is alive and responding.
   ///
@@ -126,7 +130,11 @@ Future<SqfliteIsolate> createIsolate(
     // The registered port was dead and has been unregistered, use ours.
     portServer.registerPort(sendPort);
   }
-  return SqfliteIsolate(sendPort: sendPort);
+  return SqfliteIsolate(
+    sendPort: sendPort,
+    // A registered worker is shared with other isolates.
+    isolate: portServer == null ? spawnedIsolate : null,
+  );
 }
 
 /// Returns an isolate from the port server registration, null if none or

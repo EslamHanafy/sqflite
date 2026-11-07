@@ -1,3 +1,8 @@
+## Unreleased
+
+* Add `sqfliteFfiCloseIsolate()` to stop the sqflite worker isolate started by the
+  current isolate (e.g. before a background Flutter engine is destroyed)
+
 ## 2.4.5
 
 * Remove the database tracker (hot restart workaround). With a SQLite built with
