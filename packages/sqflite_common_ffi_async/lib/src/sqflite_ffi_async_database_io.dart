@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart';
 import 'package:sqflite_common_ffi_async/src/sqflite_ffi_async_database.dart';
+import 'package:sqlite3/common.dart' as sqlite3;
 import 'package:sqlite_async/sqlite_async.dart' as sqlite_async;
 
 import 'import.dart';
@@ -51,6 +52,20 @@ class SqfliteDatabaseFfiAsyncIo extends SqfliteDatabaseFfiAsyncBase {
       path: path,
       options: sqliteOptions,
     );
+    // sqlite_async opens its connections on the first statement: open them
+    // now, as the other implementations, so that the file exists and an open
+    // error is an openDatabase error.
+    try {
+      await ffiAsyncDatabase.initialize();
+    } on sqlite3.SqliteException catch (e, st) {
+      // As the other implementations (isOpenFailedError).
+      Error.throwWithStackTrace(
+        ffiWrapSqliteException(e, code: 'open_failed'),
+        st,
+      );
+    } catch (e, st) {
+      Error.throwWithStackTrace(ffiWrapAnyException(e), st);
+    }
     return ffiAsyncId;
   }
 }

@@ -905,10 +905,28 @@ class _SqfliteDatabaseFactoryLogger
     }
   }
 
+  /// The delegate performs the actual delete.
+  @override
+  Future<void> invokeDeleteDatabase(String path) =>
+      _delegate.deleteDatabase(path);
+
+  @override
+  Future<Database> openDatabase(String path, {OpenDatabaseOptions? options}) {
+    // The open is done here with the calls of the delegate, not by its
+    // openDatabase: its default open options, if any, are applied here.
+    var delegate = _delegate;
+    if (delegate is SqfliteDatabaseFactoryOpenOptionsMapper) {
+      options = (delegate as SqfliteDatabaseFactoryOpenOptionsMapper)
+          .mapOpenOptions(options);
+    }
+    return super.openDatabase(path, options: options);
+  }
+
   @override
   Future<void> deleteDatabase(String path) async {
     Future<void> doDeleteDatabase() {
-      return _delegate.deleteDatabase(path);
+      // Also removes the single instance database from our own cache.
+      return super.deleteDatabase(path);
     }
 
     if (_options.type == SqfliteDatabaseFactoryLoggerType.all) {

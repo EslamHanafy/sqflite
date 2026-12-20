@@ -3,8 +3,10 @@ name: sqflite-common-ffi-web-options
 description: >-
   Use when customizing or debugging sqflite on the web with
   package:sqflite_common_ffi_web beyond the default factory:
-  createDatabaseFactoryFfiWeb, SqfliteFfiWebOptions (sqlite3WasmUri,
-  sharedWorkerUri, indexedDbName, inMemory, forceAsBasicWorker), serving
+  createDatabaseFactoryFfiWeb, SqfliteFfiWebOptions (sqlite3WasmUri and
+  encryption with sqlite3mc.wasm and sqfliteFfiWebEncryptedDatabasePath,
+  sharedWorkerUri, indexedDbName, inMemory, opfs, forceAsBasicWorker), OPFS
+  storage (databaseFactoryFfiWebOpfs, sqfliteFfiWebOpfsSupported), serving
   sqlite3.wasm and sqflite_sw.js from another location or name, the
   sw_js_file pubspec override, several isolated IndexedDB stores,
   sqfliteFfiWebLoadSqlite3Wasm and sqfliteFfiWebStartSharedWorker,
@@ -43,8 +45,12 @@ final databaseFactoryCustomWeb = createDatabaseFactoryFfiWeb(
   starts its own worker connection / wasm instance on first use, guarded by a
   lock, and keeps it for the life of the page.
 * `noWebWorker: true` loads the wasm in the main thread using the same
-  options (`sqlite3WasmUri`, `indexedDbName`); `sharedWorkerUri` is ignored.
-  `databaseFactoryFfiWebNoWebWorker` is this with default options.
+  options (`sqlite3WasmUri`, `indexedDbName`, `inMemory`); `sharedWorkerUri`
+  is ignored. `databaseFactoryFfiWebNoWebWorker` is this with default
+  options. The factories of a page share the sqflite state (the open
+  databases by path, the handler of the last initialized no worker
+  factory): use one no worker configuration per page, not mixed with worker
+  factories.
 * `tag` (default `ffi_web`) only labels the factory in logs and
   `toString()`.
 * Options are sent to the worker before the first database call
@@ -54,14 +60,29 @@ final databaseFactoryCustomWeb = createDatabaseFactoryFfiWeb(
   options arriving later (another tab, a second factory with the same
   `sharedWorkerUri`) do not change a running worker. Use one option set per
   worker script; for a different `indexedDbName` or `sqlite3WasmUri` use a
-  different `sharedWorkerUri` (a copy of the worker file) or
-  `noWebWorker: true`.
+  different `sharedWorkerUri` (a copy of the worker file, or the same file
+  with a query: `sqflite_sw.js?wasm=sqlite3mc`) or `noWebWorker: true`.
 
 ### SqfliteFfiWebOptions
 
 * `sqlite3WasmUri` (default `sqlite3.wasm` relative to the page in
   no-worker mode, and relative to the worker script otherwise). Use an
   absolute path (`/sqlite3.wasm`) when the app is served from nested routes.
+  `Uri.parse('sqlite3mc.wasm')` (fetched by `setup --sqlite3mc`) encrypts:
+  open `sqfliteFfiWebEncryptedDatabasePath('my.db', options: options)`
+  (`file:my.db?vfs=multipleciphers-indexeddb`, `multipleciphers-sqflite-opfs`
+  with `opfs: true`, `multipleciphers-dart-memory` with `inMemory: true`;
+  `databaseFactoryFfiWebOpfs` loads `sqlite3.wasm`, so set `opfs: true` in
+  these options) and run
+  `PRAGMA key = '...'` in `onConfigure`. Without the `vfs` parameter
+  `PRAGMA key` fails (`Encryption is not supported by the VFS`); with
+  `sqlite3.wasm` the `vfs` fails (`no such vfs`) but a `PRAGMA key` alone is
+  ignored and the database is stored in clear. A wrong password fails the
+  open (`file is not a database`); double the quotes of the password
+  (an SQL string). `PRAGMA rekey = '...'` changes the password of the
+  open database (`''` removes it, and it encrypts a plain one opened on
+  the cipher `vfs`). The helpers (`deleteDatabase`,
+  `databaseExists`, `read/writeDatabaseBytes`) take the name or the uri.
 * `sharedWorkerUri` (default `sqflite_sw.js`): the worker script produced by
   setup. Rename or version it (`sqflite_sw_v2.js`) to force browsers to
   reload the worker after a package upgrade; the setup output name can be
@@ -76,12 +97,36 @@ final databaseFactoryCustomWeb = createDatabaseFactoryFfiWeb(
   then re-run `dart run sqflite_common_ffi_web:setup` and pass the same name
   in `sharedWorkerUri`.
 * `indexedDbName` (default `sqflite_databases`): the IndexedDB database
-  hosting the virtual file system. Factories with different names (and
-  different workers, see above) are fully isolated stores, for example
-  production data vs. a scratch store.
-* `inMemory`: declared and transported, but the current loader always opens
-  the IndexedDB file system; do not rely on it. Use `inMemoryDatabasePath`
-  as the database path for a non-persistent database instead.
+  hosting the virtual file system. Factories with different names and
+  different worker files (see above) are isolated stores, for example
+  production data vs. a scratch store (not two no worker factories of the
+  same page).
+* `inMemory: true`: nothing is persisted, the databases live in memory until
+  the page (or the worker) goes away; `indexedDbName` is ignored (up to
+  1.2.0+1 the option was ignored and the databases went to IndexedDB). For a
+  single temporary database, `inMemoryDatabasePath` as the path is enough.
+* `opfs: true` (1.3.0, also the ready-made `databaseFactoryFfiWebOpfs`): each
+  database is stored in its own directory of the origin private file system
+  instead of IndexedDB, on disk rather than as an in-memory image. The page's
+  OPFS factories then share a dedicated worker, kept across hot restarts
+  (OPFS synchronous access handles only exist in dedicated workers), so not
+  with `noWebWorker: true` (`ArgumentError`), and a database opened in one
+  tab cannot be opened in another until it is closed there or that tab's
+  worker goes away (`NoModificationAllowedError`).
+  `ATTACH DATABASE` of a database the factory has not opened fails, and
+  `indexedDbName` is ignored. A `sqflite_sw.js` built before 1.3.0 is
+  rejected with a hint to run setup again.
+  * Choose the factory with `await sqfliteFfiWebOpfsSupported()` (pass the
+    same `options:` for a custom worker url): asked to the worker, false in an
+    insecure context, without synchronous access handles or when OPFS is
+    refused (private browsing). No synchronous check exists: the page does
+    not see the synchronous access handles. Decide once: never fall back to
+    the IndexedDB factory after a failed open or a locked database, it holds
+    other databases (nothing is migrated; `readDatabaseBytes()` /
+    `writeDatabaseBytes()` to move one).
+  * Chrome bug: leaving or reloading a page while a database is being written
+    can freeze the tab a few times in a hundred (headless Chrome 157); the
+    data stays intact and the database opens again once the tab is closed.
 * `forceAsBasicWorker` is `@visibleForTesting` (used by
   `databaseFactoryFfiWebBasicWebWorker`): forces a dedicated `Worker`
   instead of a `SharedWorker`. Do not set it in application code.
@@ -89,7 +134,8 @@ final databaseFactoryCustomWeb = createDatabaseFactoryFfiWeb(
 
 ### Lower-level entry points
 
-* `sqfliteFfiWebLoadSqlite3Wasm(options)` opens the IndexedDB file system,
+* `sqfliteFfiWebLoadSqlite3Wasm(options)` opens the IndexedDB file system
+  (an in-memory one with `inMemory: true`),
   fetches the wasm and returns a `SqfliteFfiWebContext` (main thread, what
   `noWebWorker` does). `sqfliteFfiWebStartSharedWorker(options)` spawns the
   shared (or basic) worker and returns a context that forwards messages.
@@ -108,16 +154,21 @@ final databaseFactoryCustomWeb = createDatabaseFactoryFfiWeb(
   `main_recv:`) and worker start-up steps.
 * Inspect the shared worker (console, breakpoints, network) in Chrome at
   `chrome://inspect/#workers`. Application > IndexedDB shows the
-  `sqflite_databases` store.
+  `sqflite_databases` store. The wasm a worker loaded: in its console,
+  `performance.getEntriesByType('resource').map(e => e.name)` (its
+  Network tab only shows the requests made once opened); from the app,
+  `PRAGMA cipher` returns a row only with `sqlite3mc.wasm`.
 * The database is tied to the origin including the port: keep the same dev
   server port between runs.
 * A failure at the first call with the console error "An error occurred
   while initializing the web worker" means the worker script could not be
   loaded (wrong `sharedWorkerUri`, setup not run, file not deployed); the
   message names the URL tried.
-* Wrong or outdated `sqlite3.wasm` shows as a load failure inside the worker
-  (visible in the worker console); re-run setup with `--force` or download
-  the wasm matching the resolved `sqlite3` version.
+* A missing, wrong or outdated `sqlite3.wasm` fails the database call with
+  an error naming the wasm url and the IndexedDB name (up to 1.2.0+1 the
+  worker answered `null`: `unsupported result null`); re-run setup with
+  `--force` or `--sqlite3-wasm-url` for the wasm matching the resolved
+  `sqlite3` version.
 
 ## Examples
 
@@ -200,6 +251,7 @@ void enableSqfliteWebLogs() {
 * Setting `sharedWorkerUri` without deploying a file at that URL, or
   changing the setup output name without updating the option (or the
   reverse).
-* Relying on `inMemory: true` for a private database.
+* Expecting `inMemory: true` on a shared worker already started by another
+  factory or tab with other options: the worker keeps its first options.
 * Using `forceAsBasicWorker` in production code.
 * Reading `SqfliteFfiWebContext.fs` from application code (unstable, `src/`).

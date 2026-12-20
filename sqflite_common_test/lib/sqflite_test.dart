@@ -76,6 +76,62 @@ abstract class SqfliteTestContext {
   /// True if the same database can be opened multiple times
   /// (`singleInstance: false`). Not supported on the web.
   bool get supportsMultipleInstances;
+
+  /// True if `PRAGMA foreign_keys = ON`, executed in `onConfigure`, turns
+  /// foreign keys on.
+  ///
+  /// Not with sqlite_async (`sqflite_common_ffi_async`): it runs every
+  /// statement in a transaction, where SQLite ignores this pragma.
+  bool get supportsForeignKeysPragma;
+
+  /// True if the factory runs the calls of the sqflite method protocol
+  /// (`invokeMethod`: openDatabase, execute, query...), which the protocol,
+  /// service and logger tests intercept.
+  ///
+  /// Not with sqlite_async (`sqflite_common_ffi_async`): its databases call
+  /// sqlite_async directly.
+  bool get supportsInvokeMethod;
+
+  /// True if a transaction can be run with `execute`: `BEGIN`, then `COMMIT`
+  /// or `ROLLBACK` in another call.
+  ///
+  /// Not with sqlite_async (`sqflite_common_ffi_async`): it runs every
+  /// statement in a transaction of its own (`cannot start a transaction
+  /// within a transaction`).
+  bool get supportsManualTransaction;
+
+  /// True if `execute` accepts several statements separated by `;` (Android
+  /// runs the first one only).
+  ///
+  /// Not with sqlite_async (`sqflite_common_ffi_async`): it fails (`Has
+  /// trailing data after the first sql statement`).
+  bool get supportsMultipleStatements;
+
+  /// True if a database call made from a transaction action waits for the
+  /// transaction (a dead lock), which the lock warning
+  /// (`utils.setLockWarningInfo`) tells.
+  ///
+  /// Not with sqlite_async (`sqflite_common_ffi_async`): such a call fails at
+  /// once (a `LockError`).
+  bool get supportsLockWarning;
+
+  /// True if `onDowngrade: onDatabaseDowngradeDelete` deletes and creates
+  /// the database again when its version goes down.
+  ///
+  /// Not with sqlite_async (`sqflite_common_ffi_async`) yet: the delete runs
+  /// in a transaction kept open across calls (`beginTransaction`), which
+  /// sqlite_async cannot do.
+  bool get supportsOnDowngradeDelete;
+
+  /// True if a transaction that SQLite ended by itself (an `INSERT OR
+  /// ROLLBACK` conflict for example) is detected: the next call in the
+  /// transaction fails with a `transaction_closed` error, and the transaction
+  /// then ends without error.
+  ///
+  /// Not with sqlite_async (`sqflite_common_ffi_async`) yet: the next call
+  /// and the end of the transaction fail with `Transaction rolled back by
+  /// earlier statement`.
+  bool get supportsTransactionClosedDetection;
 }
 
 /// sqflite test context mixin.
@@ -93,6 +149,27 @@ mixin SqfliteTestContextMixin implements SqfliteTestContext {
   /// Multiple connections to the same database are not supported on the web.
   @override
   bool get supportsMultipleInstances => !isWeb;
+
+  @override
+  bool get supportsForeignKeysPragma => true;
+
+  @override
+  bool get supportsInvokeMethod => true;
+
+  @override
+  bool get supportsManualTransaction => true;
+
+  @override
+  bool get supportsMultipleStatements => true;
+
+  @override
+  bool get supportsLockWarning => true;
+
+  @override
+  bool get supportsOnDowngradeDelete => true;
+
+  @override
+  bool get supportsTransactionClosedDetection => true;
 
   /// FFI implementation is strict
   @override

@@ -20,21 +20,32 @@ During development, it is sometimes very likely that the error thrown by `openDa
 
 ## Handling SQL error
 
-There could be 2 types of error:
+There could be 3 types of error:
 - *Syntax error*: If a SQL command could not be parsed (by `sqflite` or `SQLite`). Here there is not much you can do but looking at the logs and fixing your implementation.
 - *SQLite error*: SQLite specific error (Syntax error can be a SQLite error) 
 - Unexpected error (I/O error, flutter platform state, sometimes impossible to recover...)
 
-It is hard to catch error consistently on multiple platforms since most of the time we get the error as a text on the native side.
+Every error comes as a `DatabaseException`, exported by `package:sqflite/sqflite.dart` and
+`package:sqflite_common_ffi/sqflite_ffi.dart`: catch this type. The class name shown in an error
+message, in a debugger or by `runtimeType` (`SqfliteDatabaseException`, `SqfliteFfiException`...)
+belongs to the implementation, it is not exported and might change.
 
-Your best bet is to try on both platform and parse the text accordingly. There are some helpers in `DatabaseException` that do something similar (very basic)
-to find out what the error can be:
-* `isNoSuchTableError`
-* `isSyntaxError`
-* `isOpenFailedError`
-* `isDatabaseClosedError`
-* `isReadOnlyError`
-* `isUniqueConstraintError`
+Use the exception helpers to identify an error, or `getResultCode()` when the numeric SQLite
+result code is needed. There is no need to parse the error message: its text differs between
+platforms, and a code it shows such as ffi `sqlite_error` is not a result code.
+
+The helpers, on every platform:
+* `isNoSuchTableError([table])`
+* `isDuplicateColumnError([column])`
+* `isSyntaxError()`
+* `isOpenFailedError()`
+* `isDatabaseClosedError()`
+* `isReadOnlyError()`
+* `isUniqueConstraintError([field])`
+* `isNotNullConstraintError([field])`
+* `getResultCode()`: the [SQLite result code](https://www.sqlite.org/rescode.html), extended
+  (for example `2067` for a unique constraint, `1555` for a primary key) on Android, iOS, macOS
+  and ffi.
 
 Improvements, tested additions are welcome.
 
@@ -42,8 +53,7 @@ For example if we perform the following SQL query if no table exists yet:
 
 ```dart
 await db.query('Test');
-// iOS: Error Domain=FMDatabase Code=19 "UNIQUE constraint failed: Test.name" UserInfo={NSLocalizedDescription=UNIQUE constraint failed: Test.name})
-// Android: UNIQUE constraint failed: Test.name (code 2067))
+// Throws a DatabaseException, its message contains: no such table: Test
 ```
 
 This could be caught this way
@@ -56,8 +66,22 @@ try {
     // ok I knew it
   }
 }
-
 ```
+
+Or, given an open `Product` table with a row whose `id` is already `1`, a duplicate primary key:
+
+```dart
+try {
+  await db.insert('Product', {'id': 1, 'title': 'Another product'});
+} on DatabaseException catch (e) {
+  if (!e.isUniqueConstraintError()) {
+    rethrow;
+  }
+  print(e.getResultCode()); // 1555 (SQLITE_CONSTRAINT_PRIMARYKEY)
+}
+```
+
+The existing row is unchanged by the failed insert.
 
 ## Strategy
 
@@ -65,12 +89,13 @@ One personal strategy is to avoid exceptions as much as possible. If any error o
 error (SQL commands malformed, invalid input), an error will be logged and it 
 will cancel the current transaction; good for testing and reproduce.
 
-Most errors could be avoided however you might have indecies and a `isUniqueContraintError` could be thrown. Here as well you could decide to avoid the potential error by
-reading data first and writing updates, everything in a transaction.
+Most errors could be avoided however you might have indices and a `isUniqueConstraintError` could be thrown. Here as well you could decide to avoid the potential error by
+reading data first and writing updates, everything in a transaction (or use
+`conflictAlgorithm: ConflictAlgorithm.replace`, see [conflict algorithm](conflict_algorithm.md)).
 
 ```dart
 Future<bool> _exists(Transaction txn, Product product) async {
-  return firstIntValue(await txn.query('Product',
+  return Sqflite.firstIntValue(await txn.query('Product',
           columns: ['COUNT(*)'],
           where: 'id = ?',
           whereArgs: [product.id])) ==
@@ -108,21 +133,23 @@ await upsertRecord(product);
 or you could try to insert and handle a constraint error:
 
 ```dart
-Future _update(Product product) async {
+Future<void> _update(Product product) async {
   await db.update('Product', product.toMap(),
       where: 'id = ?', whereArgs: [product.id]);
 }
 
-Future< _insert(Product product) async {
+Future<void> _insert(Product product) async {
   await db.insert('Product', product.toMap()..['id'] = product.id);
 }
 
-Future upsertRecord(Product product) async {
+Future<void> upsertRecord(Product product) async {
   try {
     await _insert(product);
   } on DatabaseException catch (e) {
     if (e.isUniqueConstraintError()) {
       await _update(product);
+    } else {
+      rethrow;
     }
   }
 }
@@ -149,9 +176,10 @@ In the last example above, there is a short race condition between _insert and _
 
 ### SQLiteBlobTooBigException (Row too big to fit into CursorWindow)
 
-There seems to be a limit of (around) 1MB when reading on Android and iOS. I could not find a portable way to allow the developer to change
-this limit.
+On Android, a query reads its rows through a cursor window (2 MB by default on current versions):
+a bigger row fails. There is no portable way to change this limit, and iOS and macOS do not have it.
 
-I find the 1MB blob limit a good limitation (firestore has a similar limit) since otherwise performance would be pretty bad.
+Keeping rows small (well under 1 MB) is a good rule anyway (firestore has a similar limit) since
+otherwise performance would be pretty bad.
 
 Solution: reduce the size of your blob or store your data in a external file and only save a reference to it in SQLite.

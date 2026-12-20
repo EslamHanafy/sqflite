@@ -1,3 +1,60 @@
+## 2.5.19
+
+* `ROLLBACK TO` a savepoint (`ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`) is no longer seen as
+  the end of the transaction: closing the database rolls back the transaction still open, and with
+  ffi a rollback done by SQLite itself is detected again (the next calls of the transaction fail
+  instead of running outside of it) (#1226, thanks to sikhunit10)
+
+## 2.5.18+1
+
+* `END` / `END TRANSACTION` in a raw execute or a batch is seen as leaving a transaction, like
+  `COMMIT`
+* `deleteDatabase` never deletes a directory: an empty path or the databases folder itself is
+  refused with an `ArgumentError` (with ffi, `deleteDatabase('')` deleted the whole databases
+  folder), also in a sandbox
+* `openDatabase` refuses a version above 2147483647 (`PRAGMA user_version` is a 32 bits integer: it
+  was stored as 0, `onCreate` ran at every open)
+* No factory change warning when the global factory is set to the same factory with default open
+  options (`databaseFactory = databaseFactorySqflitePluginWal`)
+* Documentation: `writeDatabaseBytes` / `readDatabaseBytes` and the WAL files (close the database,
+  `deleteDatabase` before a restore), `onCreate` runs when the database has no version yet, a
+  downgrade without `onDowngrade` saves the lower version, one statement per `execute`,
+  `readTransaction`, result codes, logger output, `auto_vacuum` before WAL in the skill
+* Add `withDefaultOpenOptions()` extension method on `DatabaseFactory` and
+  `DefaultOpenDatabaseOptions`: a factory whose databases are all configured
+  by an `onConfigure` called first at each open, before the one of the open
+  (journal mode, encryption key, pragmas), for any implementation and any
+  package opening its databases on it. An implementation can extend
+  `DefaultOpenDatabaseOptions` with its own options
+  (`DefaultOpenDatabaseOptionsSqflitePlugin` in `sqflite`)
+
+## 2.5.17
+
+* Fix a transaction whose COMMIT failed never completing on dart2wasm (web
+  builds with `--wasm`): the database stayed locked and the app's futures
+  stopped (dart2wasm `rethrow` bug, worked around:
+  https://github.com/dart-lang/sdk/issues/64892)
+* A transaction whose final ROLLBACK fails (already rolled back by SQLite or
+  by the action, database closed) throws the action's own error, and
+  `readTransaction` returns its result: the ROLLBACK error replaced them
+
+## 2.5.16
+
+* Doc: README and example tab; `openDatabase`/`OpenDatabaseOptions` dartdoc
+  (a read-only open still calls `onConfigure`/`onOpen`, `:memory:` is shared
+  while open); iterate doc method names
+* Fix the single instance cache: closing an already closed database no longer
+  drops a newer instance opened at the same path, and after an
+  `onDatabaseDowngradeDelete` open or a `deleteDatabase` through
+  `SqfliteDatabaseFactoryLogger`, `openDatabase` no longer returns a second (or
+  the deleted) instance
+* `Batch.apply()` in `onCreate`/`onUpgrade`/`onDowngrade` runs in the open
+  transaction instead of hanging
+* `openDatabase` no longer modifies the given `OpenDatabaseOptions` (options with
+  `onDatabaseDowngradeDelete` can be reused)
+* `DatabaseException.getResultCode()` returns null instead of throwing when the
+  exception has no message
+
 ## 2.5.15
 
 * Fix every later call hanging after a failed `COMMIT` of a transaction or a batch

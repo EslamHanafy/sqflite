@@ -8,6 +8,7 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' show join;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart' as ffi;
 import 'package:test/test.dart';
 
 void main() {
@@ -135,4 +136,164 @@ void main() {
       await db.close();
     }
   });
+
+  group('databaseFactoryFfiWal', () {
+    late Directory dir;
+    setUp(() async {
+      dir = await Directory.systemTemp.createTemp('sqflite_ffi_wal_');
+    });
+    tearDown(() async {
+      await dir.delete(recursive: true);
+    });
+    Future<Object?> journalMode(Database db) async =>
+        (await db.rawQuery('PRAGMA journal_mode')).first.values.first;
+
+    test('as the global factory', () async {
+      var path = join(dir.path, 'global.db');
+      var previous = ffi.databaseFactoryOrNull;
+      try {
+        ffi.databaseFactoryOrNull = databaseFactoryFfiWal;
+        // The global open.
+        var db = await ffi.openDatabase(path);
+        expect(await journalMode(db), 'wal');
+        await db.close();
+        await ffi.deleteDatabase(path);
+        expect(File(path).existsSync(), isFalse);
+      } finally {
+        ffi.databaseFactoryOrNull = previous;
+      }
+    });
+
+    test('wal', () async {
+      var path = join(dir.path, 'wal.db');
+      // The plain factory: not in this mode.
+      var db = await databaseFactoryFfi.openDatabase(path);
+      expect(await journalMode(db), 'delete');
+      await db.close();
+
+      // Opened twice: set before the onConfigure of the open, each time.
+      for (var i = 0; i < 2; i++) {
+        var calls = <String>[];
+        db = await databaseFactoryFfiWal.openDatabase(
+          path,
+          options: OpenDatabaseOptions(
+            version: 1,
+            onConfigure: (db) async {
+              calls.add('onConfigure ${await journalMode(db)}');
+            },
+            onCreate: (db, version) async {
+              calls.add('onCreate');
+              await db.execute('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+            },
+            onOpen: (db) {
+              calls.add('onOpen');
+            },
+          ),
+        );
+        expect(calls, ['onConfigure wal', if (i == 0) 'onCreate', 'onOpen']);
+        expect(await journalMode(db), 'wal');
+        await db.insert('t', {'id': i + 1});
+        expect(File('$path-wal').existsSync(), isTrue);
+        await db.close();
+      }
+
+      // Kept in the file: the plain factory finds it.
+      db = await databaseFactoryFfi.openDatabase(path);
+      expect(await journalMode(db), 'wal');
+      expect(await db.query('t'), [
+        {'id': 1},
+        {'id': 2},
+      ]);
+      await db.close();
+    });
+
+    test('read only and in memory', () async {
+      // Opened as databaseFactoryFfi does: the pragma would fail on a read
+      // only database that is not in this mode yet.
+      var path = join(dir.path, 'read_only.db');
+      var db = await databaseFactoryFfi.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          version: 1,
+          onCreate: (db, version) =>
+              db.execute('CREATE TABLE t (id INTEGER PRIMARY KEY)'),
+        ),
+      );
+      await db.close();
+      var configured = false;
+      db = await databaseFactoryFfiWal.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          readOnly: true,
+          onConfigure: (db) {
+            configured = true;
+          },
+        ),
+      );
+      expect(configured, isTrue);
+      expect(await journalMode(db), 'delete');
+      expect(await db.query('t'), isEmpty);
+      await db.close();
+
+      db = await databaseFactoryFfiWal.openDatabase(inMemoryDatabasePath);
+      expect(await journalMode(db), 'memory');
+      await db.close();
+    });
+
+    test('the databases of databaseFactoryFfi', () async {
+      expect(databaseFactoryFfiWal, same(databaseFactoryFfiWal));
+      expect(databaseFactoryFfiWal, isNot(same(databaseFactoryFfi)));
+      expect(
+        await databaseFactoryFfiWal.getDatabasesPath(),
+        await databaseFactoryFfi.getDatabasesPath(),
+      );
+
+      // A database already open is returned as is.
+      var path = join(dir.path, 'shared.db');
+      var db = await databaseFactoryFfi.openDatabase(path);
+      var walDb = await databaseFactoryFfiWal.openDatabase(path);
+      expect(walDb, same(db));
+      expect(await journalMode(db), 'delete');
+      await db.close();
+
+      expect(await databaseFactoryFfiWal.databaseExists(path), isTrue);
+      await databaseFactoryFfiWal.deleteDatabase(path);
+      expect(await databaseFactoryFfi.databaseExists(path), isFalse);
+    });
+  });
+
+  for (var noIsolate in [false, true]) {
+    var factory = noIsolate ? databaseFactoryFfiNoIsolate : databaseFactory;
+    test(
+      'batch rolling back the transaction (noIsolate: $noIsolate)',
+      () async {
+        var db = await factory.openDatabase(inMemoryDatabasePath);
+        try {
+          await db.execute('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+          await db.insert('t', {'id': 1});
+          try {
+            await db.transaction((txn) async {
+              var batch = txn.batch();
+              batch.rawInsert('INSERT OR ROLLBACK INTO t (id) VALUES (1)');
+              await batch.commit();
+            });
+            fail('should fail');
+          } on DatabaseException catch (e) {
+            // Not the error of the ROLLBACK that followed.
+            expect(e.isUniqueConstraintError(), isTrue, reason: '$e');
+          }
+          // The database is usable.
+          await db.transaction((txn) async {
+            await txn.insert('t', {'id': 2});
+          });
+          expect(await db.query('t'), [
+            {'id': 1},
+            {'id': 2},
+          ]);
+        } finally {
+          await db.close();
+        }
+      },
+    );
+  }
 }

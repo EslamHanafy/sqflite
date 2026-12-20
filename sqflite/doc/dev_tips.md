@@ -2,7 +2,8 @@
 
 ## Debugging
 
-Unfortunately at this point, we cannot use sqflite in unit test.
+The sqflite plugin does not run in unit tests, but your code can, using
+`sqflite_common_ffi` (see [Unit tests](#unit-tests) below and [testing](testing.md)).
 Here are some debugging tips when you encounter issues:
 
 ### Try the experimental Logger
@@ -10,24 +11,31 @@ Here are some debugging tips when you encounter issues:
 **Experimental feature**
 
 The easiest is to wrap the factory you are using with `SqfliteDatabaseFactoryLogger`
+from `package:sqflite_common/sqflite_logger.dart` (add `sqflite_common` to your
+dependencies; being experimental, it triggers an `experimental_member_use` warning).
 
 ```dart
+import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common/sqflite_logger.dart';
 
 Future<void> main() async {
-  var factoryWithLogs = SqfliteDatabaseFactoryLogger(databaseFactory,
-          options: SqfliteLoggerOptions(
-                  type: SqfliteDatabaseFactoryLoggerType.all));
-  var db = await factoryWithLogs.openDatabase(inMemoryDatabasePath,
-          options: OpenDatabaseOptions(
-              version: 1,
-              onCreate: (db, _) {
-                db.execute('''
+  var factoryWithLogs = SqfliteDatabaseFactoryLogger(
+    databaseFactory,
+    options: SqfliteLoggerOptions(type: SqfliteDatabaseFactoryLoggerType.all),
+  );
+  var db = await factoryWithLogs.openDatabase(
+    inMemoryDatabasePath,
+    options: OpenDatabaseOptions(
+      version: 1,
+      onCreate: (db, _) async {
+        await db.execute('''
   CREATE TABLE Product (
     id TEXT PRIMARY KEY,
     title TEXT
    )''');
-          }));
+      },
+    ),
+  );
   await db.close();
 }
 ```
@@ -111,7 +119,6 @@ dev_dependencies:
 ```
 
 ```dart
-import 'package:sqflite_common/sqlite_api.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:test/test.dart';
 
@@ -169,15 +176,15 @@ following in you app manifest (in the application object):
 
 Alternatively, a more conservative (multiplatform) way is to call during onConfigure:
 
-```db
-await db.execute('PRAGMA journal_mode=WAL')
+```dart
+await db.execute('PRAGMA journal_mode=WAL');
 ```
 
 As reported [here](https://github.com/tekartik/sqflite/issues/929) on sqflite Android, if the metadata is not set
 in the manifest, the following should be used
 
-```db
-await db.rawQuery('PRAGMA journal_mode=WAL')
+```dart
+await db.rawQuery('PRAGMA journal_mode=WAL');
 ```
 
 so something like that could be used, however, I do recommend setting the metadata in the manifest.
@@ -188,6 +195,68 @@ try {
 } catch (e) {
   await db.rawQuery('PRAGMA journal_mode=WAL');
 }
+```
+
+### Enable WAL for the databases of a factory
+
+`databaseFactorySqflitePluginWal` is the plugin factory opening its databases
+in WAL mode, without the manifest: managed by Android there, as the meta-data
+does, set by the pragma at each open on iOS and macOS.
+
+```dart
+var db = await databaseFactorySqflitePluginWal.openDatabase(path);
+// or for the databases of a package
+var idbFactory = getIdbFactorySqflite(databaseFactorySqflitePluginWal);
+```
+
+To choose what is applied, give the factory default open options with
+`withDefaultOpenOptions` (`sqflite_common` 2.5.18):
+`DefaultOpenDatabaseOptionsSqflitePlugin` adds the options of the plugin to
+`DefaultOpenDatabaseOptions`.
+
+```dart
+var factory = databaseFactory.withDefaultOpenOptions(
+  DefaultOpenDatabaseOptionsSqflitePlugin(
+    androidWalEnabled: true,
+    // iOS and macOS (changes nothing on Android then)
+    onConfigure: (db) => db.setJournalMode('WAL'),
+  ),
+);
+var db = await factory.openDatabase(path);
+```
+
+`androidWalEnabled` is ignored on iOS and macOS, and for a read-only or an
+in-memory database; `false` opens without it even when the manifest enables
+it. `onConfigure` is called at each open, before the one of the open. A
+package that opens its own databases (idb_sqflite, sembast_sqflite) gets both
+when given this factory. These factories share the databases of the factory
+they come from: a database already open is returned as is.
+
+On iOS and macOS the WAL mode is kept in the file: a database once opened by
+these factories is still in WAL mode when `databaseFactorySqflitePlugin`
+opens it later (and its `-wal` and `-shm` files stay next to it once closed,
+the `-wal` one emptied). On Android, an open without write-ahead logging (no
+`androidWalEnabled`, no manifest value) sets Android's default journal mode
+(`truncate`) back.
+
+Both can be the global `databaseFactory` (`sqflite` 2.4.7-2), so that the
+global `openDatabase()` and the packages using it open in WAL mode too. Set
+it in `main()`, before any database is opened:
+
+```dart
+databaseFactory = databaseFactorySqflitePluginWal;
+```
+
+For one database, the same option is in the options of the open:
+
+```dart
+var db = await databaseFactory.openDatabase(
+  path,
+  options: OpenDatabaseOptionsSqflitePlugin(
+    version: 1,
+    androidWalEnabled: true,
+  ),
+);
 ```
 
 ### Generic way of enabling WAL mode
@@ -204,8 +273,13 @@ onConfigure: (db) async {
 
 ## AUTO_VACUUM
 
-`PRAGMA auto_vacuum = xxx` must be called before tables are created during `onConfigure` and before setting the WAL mode. In
+`PRAGMA auto_vacuum = xxx` must be called before tables are created during `onConfigure` and before setting the WAL mode
+(once WAL has written the header of a new file, SQLite ignores it without an error). In
 `onConfigure` you can check the database version and if it is 0, you can assume the database is new.
+
+A factory that sets the WAL mode itself (`databaseFactorySqflitePluginWal`, `databaseFactoryFfiWal`) does it before the
+`onConfigure` of the open, so `auto_vacuum` set there is ignored for a new file: for such a database, use the plain
+factory with an `onConfigure` (or `withDefaultOpenOptions()`) that sets `auto_vacuum` first, then the WAL mode.
 
 ```dart
 onConfigure: (db) async {
@@ -229,7 +303,7 @@ SELECT * FROM Test ORDER BY name COLLATE LOCALIZED ASC
 
 There is an extra Android only API to specify the locale to use:
 ```dart
-await database.setLocale('fr-FR');
+await database.androidSetLocale('fr-FR');
 ```
 
 This API must be called during onConfigure (each time you open the database). The specified IETF BCP 47 language tag
@@ -246,5 +320,5 @@ var db = await openDatabase(path,
               await db.execute('CREATE TABLE Test(name TEXT)');
             });
 // Localized sorting.
-var result = await db.query('Test', orderBy: 'name COLLATE LOCALIZED ASC'));
+var result = await db.query('Test', orderBy: 'name COLLATE LOCALIZED ASC');
 ```

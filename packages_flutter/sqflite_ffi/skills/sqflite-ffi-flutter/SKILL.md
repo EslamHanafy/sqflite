@@ -62,8 +62,9 @@ Future<void> main() async {
   * `sqflite_ffi`: Flutter app that wants ffi everywhere (or on desktop with
     zero setup) and/or uses the database from several isolates.
   * `sqflite_common_ffi_web` for the web: `sqflite_ffi` is a no-op there
-    (`SqfliteFfiPlugin.registerWith()` does nothing and
-    `sqfliteDatabaseFactoryFfi` returns the unsupported ffi factory).
+    (`SqfliteFfiPlugin.registerWith()` does nothing,
+    `sqfliteDatabaseFactoryFfi` throws `UnsupportedError` and
+    `createSqfliteDatabaseFactoryFfi` throws `UnimplementedError`).
 * Registration order: `SqfliteFfiPlugin.registerWith()` uses
   `databaseFactoryOrNull ??=`, and so does the native `sqflite` plugin
   (`SqflitePlugin.registerWith()`). When both plugins are in the app the
@@ -78,7 +79,10 @@ Future<void> main() async {
 * `createSqfliteDatabaseFactoryFfi({SqfliteFfiInit? ffiInit})` returns a new
   factory that still shares the isolate through `IsolateNameServer`.
   `ffiInit` must be top-level or static and runs in the sqflite isolate
-  before the first SQLite call; the native library itself is selected by the
+  before the first SQLite call, only when this factory starts the shared
+  isolate: if `sqfliteDatabaseFactoryFfi`, another factory or another Flutter
+  isolate started it first, `ffiInit` is not called. Use one factory for the
+  whole app. The native library itself is selected by the
   `sqlite3` build hook user defines in `pubspec.yaml`
   (`hooks.user_defines.sqlite3.source`), see `sqflite-common-ffi-desktop`.
 * Do not assume plugin registration in background isolates (`compute`,
@@ -87,10 +91,10 @@ Future<void> main() async {
   `dart:ui`) before the global `openDatabase()`, or use
   `sqfliteDatabaseFactoryFfi` directly: the `IsolateNameServer` lookup works
   in any isolate without registration.
-* When two isolates open the same file, pass
-  `OpenDatabaseOptions(rollbackActiveTransactionOnOpen: false)` (the default
-  is `true` in debug mode) so the second `openDatabase` does not roll back a
-  transaction running in the first isolate. Do not `close()` a shared
+* When two isolates open the same file, the second `openDatabase` never
+  rolls back a transaction running in the first isolate
+  (`rollbackActiveTransactionOnOpen` has no effect with ffi): its calls wait
+  for the end of that transaction. Do not `close()` a shared
   single-instance database from the background isolate; the owner closes it.
 * Stale registrations (hot restart leaves a dead port in
   `IsolateNameServer`) are detected with a ping (2 s timeout) and replaced
@@ -120,10 +124,7 @@ import 'package:sqflite_ffi/sqflite_ffi.dart';
 
 Future<void> _insertInIsolate(String path) async {
   // Same sqflite isolate as the main isolate: same Database instance.
-  final db = await sqfliteDatabaseFactoryFfi.openDatabase(
-    path,
-    options: OpenDatabaseOptions(rollbackActiveTransactionOnOpen: false),
-  );
+  final db = await sqfliteDatabaseFactoryFfi.openDatabase(path);
   await db.transaction((txn) async {
     await txn.insert('Test', {'name': 'isolate 1'});
     await txn.insert('Test', {'name': 'isolate 2'});
@@ -139,7 +140,6 @@ Future<List<Object?>> run(String path) async {
       onCreate: (db, _) => db.execute(
         'CREATE TABLE Test (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)',
       ),
-      rollbackActiveTransactionOnOpen: false,
     ),
   );
   try {
@@ -234,10 +234,7 @@ import 'package:sqflite_ffi/sqflite_ffi.dart';
 Future<int> countInIsolate(String path) => Isolate.run(() async {
       // Needed for the global openDatabase(); not for sqfliteDatabaseFactoryFfi.
       DartPluginRegistrant.ensureInitialized();
-      final db = await openDatabase(
-        path,
-        options: OpenDatabaseOptions(rollbackActiveTransactionOnOpen: false),
-      );
+      final db = await openDatabase(path);
       final rows = await db.rawQuery('SELECT COUNT(*) AS c FROM Note');
       return rows.first['c'] as int;
     });
@@ -249,7 +246,8 @@ Future<int> countInIsolate(String path) => Isolate.run(() async {
 import 'package:sqflite_ffi/sqflite_ffi.dart';
 
 void _ffiInit() {
-  // Runs inside the shared sqflite isolate before the first SQLite call.
+  // Runs inside the shared sqflite isolate before the first SQLite call, if
+  // this factory is the first one used in the app (it starts the isolate).
 }
 
 final myFactory = createSqfliteDatabaseFactoryFfi(ffiInit: _ffiInit);
@@ -285,8 +283,6 @@ void main() {
   `databaseFactory.setDatabasesPath(...)`: the default folder is under `/`,
   not writable.
 * Closing a shared single-instance database from a background isolate.
-* Opening the same file from two isolates in debug mode without
-  `rollbackActiveTransactionOnOpen: false`.
 * Calling `openDatabase()` in a hand-spawned isolate without
   `DartPluginRegistrant.ensureInitialized()`: `databaseFactory not
   initialized`.

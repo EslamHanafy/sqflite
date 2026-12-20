@@ -1,5 +1,47 @@
-## 2.4.5
+## 2.4.8
 
+* With sqflite_android 2.4.8 and sqflite_common 2.5.19: `ROLLBACK TO` a savepoint keeps the
+  transaction open (before Android 9 it rolled back the whole transaction), on Android calls made
+  during a transaction are answered when the database is closed right after it
+* Documentation: transactions and savepoints (`doc/transactions.md`), never run `BEGIN`, `COMMIT`
+  or `ROLLBACK` yourself, the differences between the implementations
+
+## 2.4.7
+
+* With sqflite_common 2.5.18: `deleteDatabase` refuses an empty path, `openDatabase` refuses a
+  version above 2147483647, no factory change warning for `databaseFactorySqflitePluginWal`
+* Documentation: the asset copy recipe deletes the previous copy first (a WAL file left by the
+  previous version replayed the old rows over the new file), `onCreate` and downgrade behaviour,
+  one statement per `execute`, `auto_vacuum` before WAL, `Sqflite.firstIntValue` in the error
+  handling example, troubleshooting fixes, dev guide rewritten, the WAL mode kept in the file on
+  iOS and macOS (a later open by `databaseFactorySqflitePlugin` stays in WAL mode)
+* `OpenDatabaseOptionsSqflitePlugin` and `DefaultOpenDatabaseOptionsSqflitePlugin`:
+  `androidWalEnabled`, write-ahead logging (WAL) managed by Android without the
+  `com.tekartik.sqflite.wal_enabled` manifest value, for one open or, with
+  `withDefaultOpenOptions()`, for every database of a factory (with an `onConfigure`)
+* `databaseFactorySqflitePluginWal`: the plugin factory opening its databases in WAL mode
+  (managed by Android, `PRAGMA journal_mode = WAL` at each open on iOS and macOS)
+* Requires sqflite_android 2.4.7 and sqflite_common 2.5.18
+
+## 2.4.6
+
+* `databaseFactorySqflitePlugin`: a native error without message throws a
+  `DatabaseException` (it was a null check error), and `readDatabaseBytes()` /
+  `writeDatabaseBytes()` resolve a relative path in the databases path, as the
+  factory registered by the plugin (sqflite_platform_interface 2.4.4)
+* `Sqflite.setLockWarningInfo()` accepts the duration or the callback alone
+* Requires sqflite_android 2.4.6, sqflite_darwin 2.4.6,
+  sqflite_platform_interface 2.4.4 and sqflite_common 2.5.17 (their fixes are
+  no longer optional when upgrading sqflite alone)
+* Doc: README (when to use what, requirements, transactions, batches,
+  isolates, concurrency), library dartdoc, troubleshooting, error handling and
+  isolate pages, skills (typed Android arguments, extended result codes,
+  cursor window, isolates)
+
+## 2.4.5+1
+
+* Doc: getting started per platform, one code base for mobile/desktop/web, common
+  pitfalls, example tab, fixed README snippets, skills updated
 * Mark the transaction closed when SQLite rolled it back by itself on Android
   (`ConflictAlgorithm.rollback`, `RAISE(ROLLBACK)`...), requires sqflite_android 2.4.5 for the fix
 

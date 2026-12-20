@@ -57,4 +57,5 @@ void main() {
     expect(await db.getVersion(), 0);
     await db.close();
   });
+  // Constraint errors: sqflite_common_test exception_test (every platform).
 }

@@ -1,3 +1,27 @@
+## 1.0.6
+
+* As the other implementations:
+  * an error thrown in a transaction reaches the caller as is (it was wrapped in a
+    `DatabaseException`),
+  * `execute` works in a `readTransaction` (on its read-only connection, a write fails), and its
+    result is kept when the action ends the transaction itself,
+  * errors carry their sql and arguments,
+  * an open error is an `open_failed` error (`isOpenFailedError()`),
+  * `close` lets the calls in progress complete (they were aborted), except when called from a
+    transaction action.
+* Requires `sqflite_common` 2.5.19 (`ROLLBACK TO` a savepoint keeps the transaction open).
+
+## 1.0.5
+
+* `deleteDatabase` of an open database closes it: opening it again reused the connections on the
+  deleted file and lost what was written next.
+* `readDatabaseBytes` of an open database checkpoints it first (the last changes were missing,
+  still in the `-wal` file).
+* `writeDatabaseBytes` creates the parent directory, `openDatabase` opens the database at once
+  (file created, open errors reported by `openDatabase`), `file::memory:` is in memory (it
+  created a temporary file).
+* Doc: README getting started and differences with sqflite_common_ffi, example, skill.
+
 ## 1.0.4
 
 * `queryCursor`/`rawQueryCursor` errors are `DatabaseException` like `rawQuery` ones (a raw

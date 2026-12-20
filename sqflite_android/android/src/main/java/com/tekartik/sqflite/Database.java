@@ -51,6 +51,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
@@ -60,6 +61,9 @@ class Database {
     // 2022-09-14 experiments show several corruption issue.
     final static boolean WAL_ENABLED_BY_DEFAULT = false;
     private static final String WAL_ENABLED_META_NAME = "com.tekartik.sqflite.wal_enabled";
+    // ROLLBACK [TRANSACTION] TO [SAVEPOINT] name
+    private static final Pattern ROLLBACK_TO_SAVEPOINT_PATTERN =
+            Pattern.compile("\\s*rollback(\\s+transaction)?\\s+to\\b", Pattern.CASE_INSENSITIVE);
     static private Boolean walGloballyEnabled;
     final boolean singleInstance;
     @NonNull
@@ -68,11 +72,12 @@ class Database {
     final int logLevel;
     @NonNull
     final Context context;
+    /// Write-ahead logging asked for this database at open, null for the manifest value.
+    @Nullable
+    final Boolean walEnabled;
     /// Delayed operations not in the current transaction.
     final List<QueuedOperation> noTransactionOperationQueue = new ArrayList<>();
     final Map<Integer, SqfliteCursor> cursors = new HashMap<>();
-    // Set by plugin
-    public DatabaseWorkerPool databaseWorkerPool;
     @Nullable
     SQLiteDatabase sqliteDatabase;
     private int transactionDepth = 0;
@@ -84,11 +89,16 @@ class Database {
     private int lastCursorId = 0; // incremental cursor id
 
     Database(Context context, String path, int id, boolean singleInstance, int logLevel) {
+        this(context, path, id, singleInstance, logLevel, null);
+    }
+
+    Database(Context context, String path, int id, boolean singleInstance, int logLevel, @Nullable Boolean walEnabled) {
         this.context = context;
         this.path = path;
         this.singleInstance = singleInstance;
         this.id = id;
         this.logLevel = logLevel;
+        this.walEnabled = walEnabled;
     }
 
     @VisibleForTesting
@@ -153,7 +163,8 @@ class Database {
                 }
             }
         }
-        if (walGloballyEnabled) {
+        // The value of the open call wins over the manifest one
+        if (walEnabled != null ? walEnabled : walGloballyEnabled) {
             // Turned on since 2.1.0-dev.1
             flags |= SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING;
         }
@@ -242,6 +253,12 @@ class Database {
         return results;
     }
 
+    // Run the operations queued during the transaction once it is over.
+    //
+    // Always in the task that ended the transaction (as darwin does), never posted: the client
+    // gets the result of the COMMIT or ROLLBACK first, a close it sends then is posted to the same
+    // worker, before a posted run of the queue. The close task stops the worker pool when no
+    // database is left, dropping that run: the queued calls were never answered.
     private void runQueuedOperations() {
         while (!noTransactionOperationQueue.isEmpty()) {
             if (currentTransactionId != null) {
@@ -253,13 +270,6 @@ class Database {
         }
     }
 
-    // run queued action asynchronously once the transaction is over
-    private void postQueuedOperationsIfNotInTransaction() {
-        if (currentTransactionId == null && !noTransactionOperationQueue.isEmpty()) {
-            databaseWorkerPool.post(this, this::runQueuedOperations);
-        }
-    }
-
     private void wrapSqlOperationHandler(final @NonNull Operation operation, Runnable r) {
         Integer transactionId = operation.getTransactionId();
         if (currentTransactionId == null) {
@@ -267,7 +277,7 @@ class Database {
             r.run();
         } else if (transactionId != null && (transactionId.equals(currentTransactionId) || transactionId == TRANSACTION_ID_FORCE)) {
             r.run();
-            postQueuedOperationsIfNotInTransaction();
+            runQueuedOperations();
 
         } else {
             // Queue for later
@@ -511,10 +521,26 @@ class Database {
         }
     }
 
+    /**
+     * Before Android 9 (API 28), SQLiteSession handles any statement starting with ROLLBACK as the
+     * end of the transaction, so ROLLBACK TO a savepoint rolls back the whole transaction. Later
+     * versions do too unless TO has a space on both sides.
+     *
+     * @return the statement with a leading ';' in this case so that it reaches SQLite
+     */
+    @NonNull
+    private static String fixRollbackToSavepoint(@NonNull String sql) {
+        if (DatabaseUtils.getSqlStatementType(sql) == DatabaseUtils.STATEMENT_ABORT
+                && ROLLBACK_TO_SAVEPOINT_PATTERN.matcher(sql).lookingAt()) {
+            return ";" + sql;
+        }
+        return sql;
+    }
+
     private void execSQL(@NonNull SqlCommand command) {
         SQLiteDatabase db = getWritableDatabase();
         try {
-            db.execSQL(command.getSql(), command.getSqlArguments());
+            db.execSQL(fixRollbackToSavepoint(command.getSql()), command.getSqlArguments());
         } catch (SQLiteException e) {
             // execSQL fails when a PRAGMA returns a row (journal_mode, locking_mode...):
             // "Queries can be performed using SQLiteDatabase query or rawQuery methods only."
@@ -732,7 +758,7 @@ class Database {
                         // we stop at the first error
                         operation.handleError(result);
                         // The transaction might have been rolled back by SQLite
-                        postQueuedOperationsIfNotInTransaction();
+                        runQueuedOperations();
                         return;
                     }
                     break;
@@ -746,7 +772,7 @@ class Database {
                         // we stop at the first error
                         operation.handleError(result);
                         // The transaction might have been rolled back by SQLite
-                        postQueuedOperationsIfNotInTransaction();
+                        runQueuedOperations();
                         return;
                     }
                     break;
@@ -760,7 +786,7 @@ class Database {
                         // we stop at the first error
                         operation.handleError(result);
                         // The transaction might have been rolled back by SQLite
-                        postQueuedOperationsIfNotInTransaction();
+                        runQueuedOperations();
                         return;
                     }
                     break;
@@ -775,7 +801,7 @@ class Database {
                         // we stop at the first error
                         operation.handleError(result);
                         // The transaction might have been rolled back by SQLite
-                        postQueuedOperationsIfNotInTransaction();
+                        runQueuedOperations();
                         return;
                     }
                     break;

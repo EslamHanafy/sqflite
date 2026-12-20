@@ -8,7 +8,8 @@ export 'database_factory_ffi_web.dart' show sqfliteFfiCloseIsolate;
 
 /// The database factory to use for ffi.
 ///
-/// Check support documentation.
+/// Not supported on the web (throws [UnsupportedError]), use
+/// `databaseFactoryFfiWeb` from the `sqflite_common_ffi_web` package.
 ///
 /// Currently supports Win/Mac/Linux.
 DatabaseFactory get databaseFactoryFfi => databaseFactoryFfiImpl;
@@ -20,6 +21,13 @@ DatabaseFactory get databaseFactoryFfi => databaseFactoryFfiImpl;
 /// Currently supports Win/Mac/Linux.
 DatabaseFactory get databaseFactoryFfiNoIsolate => throw UnimplementedError(
   'databaseFactoryFfiNoIsolate only supported for io application',
+);
+
+/// The database factory to use for ffi in write-ahead logging mode.
+///
+/// Not supported on the web.
+DatabaseFactory get databaseFactoryFfiWal => throw UnimplementedError(
+  'databaseFactoryFfiWal only supported for io application',
 );
 
 /// Creates an FFI database factory
@@ -35,7 +43,8 @@ DatabaseFactory createDatabaseFactoryFfi({
 
 /// Optional. Initialize ffi loader.
 ///
-/// Call in main until you find a loader for your needs.
+/// Call in main until you find a loader for your needs. Does nothing on the
+/// web.
 void sqfliteFfiInit() {
   // noop on web
 }

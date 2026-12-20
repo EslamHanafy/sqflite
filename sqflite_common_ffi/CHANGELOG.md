@@ -3,6 +3,35 @@
 * Add `sqfliteFfiCloseIsolate()` to stop the sqflite worker isolate started by the
   current isolate (e.g. before a background Flutter engine is destroyed)
 
+## 2.4.8
+
+* `databaseFactoryFfiWal`: `databaseFactoryFfi` opening its databases in
+  write-ahead logging (WAL) mode (`PRAGMA journal_mode = WAL` at each open,
+  before the `onConfigure` of the open; not for a read-only nor an in-memory
+  database)
+
+## 2.4.7
+
+* Error message starts with `DatabaseException(ffi <code> <result code>: ...)`
+  like the native implementations (it was `SqfliteFfiException(...)`, a type
+  that is not exported: catch `DatabaseException`); the message is no longer
+  printed twice when using an isolate or a web worker
+* Doc: handling errors (README, `isUniqueConstraintError()`, `getResultCode()`)
+
+## 2.4.6
+
+* `createDatabaseFactoryFfi(noIsolate: true, ffiInit: ...)` calls `ffiInit`
+  once instead of before every database call
+* A throwing `ffiInit` makes the database calls fail with its error (they
+  waited forever); the next call tries again
+* A batch statement ending the transaction (`INSERT OR ROLLBACK`...) inside
+  `transaction()` reports its own error instead of
+  `cannot rollback - no transaction is active`
+* Closing or deleting a database with an open cursor releases the cursor (the
+  file stayed locked, `database is locked` when opened again)
+* Doc: README (SQLite bundled by the build hooks), example, encryption with the
+  sqlite3mc/sqlcipher hooks, dartdoc (`ffiInit`, the shared background isolate)
+
 ## 2.4.5
 
 * Remove the database tracker (hot restart workaround). With a SQLite built with

@@ -44,7 +44,7 @@ skills (`sqflite-open-database`, `sqflite-crud-and-transactions`,
 
 ### Dependency and import
 
-* Add `sqflite_common_ffi: ^2.4.2` to `dependencies` (or `dev_dependencies`
+* Add `sqflite_common_ffi: ^2.4.5` to `dependencies` (or `dev_dependencies`
   when it is only used by tests). It requires Dart 3.12 and `sqlite3 >= 3`.
 * Import `package:sqflite_common_ffi/sqflite_ffi.dart`. It re-exports
   `package:sqflite_common/sqflite.dart`, so `Database`, `DatabaseFactory`,
@@ -55,7 +55,8 @@ skills (`sqflite-open-database`, `sqflite-crud-and-transactions`,
   only). In a Flutter project either import works; prefer `sqflite_common_ffi`
   in code shared with tests.
 * Public API of the package: `sqfliteFfiInit`, `databaseFactoryFfi`,
-  `databaseFactoryFfiNoIsolate`, `createDatabaseFactoryFfi`, the `SqfliteFfiInit`
+  `databaseFactoryFfiNoIsolate`, `databaseFactoryFfiWal`,
+  `createDatabaseFactoryFfi`, the `SqfliteFfiInit`
   typedef (`void Function()`) and `SqfliteFfiIsolatePortServer`. Nothing under
   `src/` is meant to be imported.
 
@@ -68,6 +69,14 @@ skills (`sqflite-open-database`, `sqflite-crud-and-transactions`,
 * `databaseFactoryFfi` is a global `DatabaseFactory` (tag `ffi`). Every call
   is sent to one background `SqfliteIsolate` spawned lazily on first use and
   shared by all ffi factories of the current Dart isolate.
+* `databaseFactoryFfiWal` (2.4.8) is `databaseFactoryFfi` opening its
+  databases in WAL mode: `PRAGMA journal_mode = WAL` at each open, before the
+  `onConfigure` of the open, not for a read-only nor an in-memory database.
+  Give it to a package opening its own databases (idb_sqflite,
+  sembast_sqflite). It shares the databases of `databaseFactoryFfi` (one
+  already open is returned as is) and can be set as the global
+  `databaseFactory` (since 2.4.8-2; a logger wrapper built on it opens
+  without the mode). It throws `UnimplementedError` on the web.
 * `databaseFactoryFfiNoIsolate` runs SQLite synchronously in the calling
   isolate. Use it inside a background isolate you already own
   (`Isolate.run`, `compute`) or in Flutter widget tests. In the main isolate of
@@ -78,7 +87,12 @@ skills (`sqflite-open-database`, `sqflite-crud-and-transactions`,
   * `ffiInit` is a top-level or static `void Function()` executed inside the
     sqflite isolate before the first SQLite call (with `noIsolate: true`, in
     the current isolate at the first call). Use it for extra native setup;
-    the library itself is selected by `sqlite3` build hooks, see below.
+    the library itself is selected by `sqlite3` build hooks, see below. If it
+    throws, the call fails with its error and the next call tries again.
+    The sqflite isolate is shared by every ffi factory of the Dart isolate and
+    created by the first call: only that factory's `ffiInit` and
+    `isolatePortServer` are used, create your custom factory before any other
+    ffi call.
   * `isolatePortServer` shares the sqflite isolate `SendPort` between Dart
     isolates (`lookupPort()`, `registerPort(SendPort)`, `unregisterPort()`).
     In Flutter use the `sqflite_ffi` package, which implements it with
@@ -96,8 +110,11 @@ skills (`sqflite-open-database`, `sqflite-crud-and-transactions`,
 
 ### Paths
 
-* `inMemoryDatabasePath` (`:memory:`) opens a private in-memory database.
-  After `close()` the data is gone.
+* `inMemoryDatabasePath` (`:memory:`) opens an in-memory database. Like any
+  path it is a single instance by default: while open, another
+  `openDatabase(inMemoryDatabasePath)` on the same factory returns the same
+  database; after `close()` the data is gone and the next open is empty.
+  `OpenDatabaseOptions(singleInstance: false)` gives a private one.
 * A relative path is joined with `getDatabasesPath()`, which for ffi is
   `<current directory>/.dart_tool/sqflite_common_ffi/databases`. This is fine
   for scripts and tests, not for an installed application: build an absolute
@@ -109,7 +126,9 @@ skills (`sqflite-open-database`, `sqflite-crud-and-transactions`,
 * `deleteDatabase(path)` closes the single instance and removes the file and
   its journal files. `databaseExists(path)` checks the file.
   `readDatabaseBytes(path)` / `writeDatabaseBytes(path, bytes)` on the
-  factory export or import a whole database file.
+  factory export or import a whole database file, the main file only: close
+  the database first, and call `deleteDatabase(path)` before a write (an old
+  `-wal` or `-journal` would be replayed over the new content).
 
 ### Native SQLite library (sqlite3 v3, build hooks)
 
@@ -148,9 +167,8 @@ skills (`sqflite-open-database`, `sqflite-crud-and-transactions`,
 * Each Dart isolate has its own sqflite isolate and connections, so
   `singleInstance` does not span Dart isolates unless an
   `isolatePortServer` is used (`sqflite_ffi` in Flutter). When two isolates
-  open the same file, pass `rollbackActiveTransactionOnOpen: false` in
-  `OpenDatabaseOptions` so one isolate does not roll back the other's
-  transaction on open.
+  open the same file, an open never rolls back the other isolate's
+  transaction (`rollbackActiveTransactionOnOpen` has no effect with ffi).
 * `singleInstance: false` (multi-instance) is simulated, keep the default.
 * Web: `databaseFactoryFfi` throws `UnsupportedError`; use
   `databaseFactoryFfiWeb` from `sqflite_common_ffi_web` (needs `sqlite3.wasm`

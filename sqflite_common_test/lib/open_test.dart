@@ -205,6 +205,48 @@ void run(SqfliteTestContext context) {
       expect(await checkFileExists(path), false);
     });
 
+    test('Open version beyond 32 bits', () async {
+      var path = await context.initDeleteDb('open_version_32_bits.db');
+      // PRAGMA user_version is a signed 32 bits integer.
+      for (var version in [0x80000000, 202612111530]) {
+        await expectLater(
+          () => factory.openDatabase(
+            path,
+            options: OpenDatabaseOptions(
+              version: version,
+              onCreate: (Database db, int version) async {
+                fail('Should fail');
+              },
+            ),
+          ),
+          throwsArgumentError,
+          reason: '$version',
+        );
+      }
+      expect(await checkFileExists(path), false);
+      // The biggest version is fine.
+      var db = await factory.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          version: 0x7FFFFFFF,
+          onCreate: (Database db, int version) async {},
+        ),
+      );
+      expect(await db.getVersion(), 0x7FFFFFFF);
+      await db.close();
+    });
+
+    test('Delete database empty path', () async {
+      await expectLater(() => factory.deleteDatabase(''), throwsArgumentError);
+      if (!context.isWeb) {
+        // The databases folder itself.
+        await expectLater(
+          () => factory.deleteDatabase('.'),
+          throwsArgumentError,
+        );
+      }
+    });
+
     test('open in sub directory', () async {
       // await context.devSetDebugModeOn(true);
       var path = await context.deleteDirectory(
@@ -507,7 +549,7 @@ void run(SqfliteTestContext context) {
       );
       expect(onOpened, true);
       await database.close();
-    });
+    }, skip: !context.supportsOnDowngradeDelete);
 
     test('Version 0 callback', () async {
       // await utils.devSetDebugModeOn(false);
@@ -554,6 +596,9 @@ void run(SqfliteTestContext context) {
       verify(openCallbacks.onDowngradeCalled, 'onDowngradCalled $step');
       await db.close();
 
+      if (!context.supportsOnDowngradeDelete) {
+        return;
+      }
       openCallbacks.onDowngrade = onDatabaseDowngradeDelete;
       var configureCount = 0;
       var callback = openCallbacks.onConfigure;
@@ -925,6 +970,22 @@ void run(SqfliteTestContext context) {
           }
         });
       });
+    } else if (context.isPlugin) {
+      // Not run on the other implementations without uri support: the path
+      // would be a file name relative to the current directory.
+      test('uri not supported', () async {
+        // A file: uri without directory crashed the Android plugin
+        // (sqflite_android <= 2.4.5). It may open (SQLite built with uri
+        // support) or fail, with a DatabaseException.
+        try {
+          var db = await factory.openDatabase(
+            'file:uri_not_supported?mode=memory',
+          );
+          await db.close();
+        } on DatabaseException catch (e) {
+          print(e);
+        }
+      });
     }
     test('Not in memory database', () async {
       // await utils.devSetDebugModeOn(true);
@@ -967,7 +1028,7 @@ void run(SqfliteTestContext context) {
       } finally {
         await db.close();
       }
-    });
+    }, skip: !context.supportsManualTransaction);
 
     test('multiple open different database', () async {
       // await context.devSetDebugModeOn(true);

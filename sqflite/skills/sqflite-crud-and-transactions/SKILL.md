@@ -4,7 +4,8 @@ description: >-
   Use when reading or writing rows with package:sqflite: execute, insert,
   query, update, delete and their raw variants (rawInsert, rawQuery,
   rawUpdate, rawDelete), where/whereArgs binding, ConflictAlgorithm (upsert
-  with replace/ignore), transaction (txn) and rollback, Batch commit/apply,
+  with replace/ignore), transaction (txn), rollback and savepoints (never a
+  manual BEGIN/COMMIT), Batch commit/apply,
   queryCursor/queryIterate for large results, SqfliteSqlCommand, supported
   column types (int, num, String, Uint8List, no bool/DateTime), reserved-name
   escaping (escapeName), Sqflite.firstIntValue for COUNT(*), and
@@ -34,15 +35,23 @@ Future<List<Map<String, Object?>>> pendingTodos(Database db) =>
 ### Statements and arguments
 
 * `execute(sql, [args])` is for DDL and statements without a result (`CREATE
-  TABLE`, `PRAGMA`, `DROP`). One statement per call; `;`-separated strings
-  are rejected.
+  TABLE`, `PRAGMA`, `DROP`). One statement per call: with `;`-separated
+  statements the behavior depends on the platform (only the first one or all
+  of them run), so never rely on it.
+* Always `await` each call; an un-awaited call runs later and its error is
+  uncaught.
 * `insert(table, values, {nullColumnHack, conflictAlgorithm})` returns the
   inserted row id (`rawInsert` too). `update(...)` / `delete(...)` and
   `rawUpdate` / `rawDelete` return the number of rows changed. `query(...)`
   / `rawQuery(...)` return `List<Map<String, Object?>>`.
 * Always bind values with `?` and an argument list (`whereArgs` or the raw
-  `arguments`). Never interpolate user data into the SQL string. `?NNN`
-  positional references (`?1`, `?2`) are supported.
+  `arguments`). Never interpolate user data into the SQL string (quotes break
+  it, SQL injection). `?NNN` positional references (`?1`, `?2`) are
+  supported.
+* In SQL, string literals use single quotes (`'text'`) and double quotes are
+  for identifiers (`"group"`). The SQLite bundled with `sqflite_common_ffi`
+  (desktop, tests) is built without double quoted string literals:
+  `VALUES("x")` fails there with `no such column`.
 * `IN (?)` does not accept a list argument. Generate one `?` per value:
   `'id IN (${List.filled(ids.length, '?').join(',')})'` with `whereArgs: ids`.
 * Test for null with `IS NULL` / `IS NOT NULL` in the SQL, not with `= ?`
@@ -55,8 +64,11 @@ Future<List<Map<String, Object?>>> pendingTodos(Database db) =>
 * Column values must be `int`, `num` (`REAL`), `String` (`TEXT`),
   `Uint8List` (`BLOB`) or `null`. `bool` is stored as `INTEGER` 0/1;
   `DateTime` as `millisecondsSinceEpoch` (`INTEGER`) or `toIso8601String()`
-  (`TEXT`); nested maps/lists as a JSON `TEXT`. Passing another type prints a
-  warning in debug mode and will throw in the future.
+  (`TEXT`); nested maps/lists as a JSON `TEXT`. A blob must be a `Uint8List`
+  (a `List<int>` is not a blob). Another type throws a `DatabaseException`
+  (`Invalid sql argument type`) with `sqflite_common_ffi` and the web, and
+  only prints a debug warning with the native plugin (result platform
+  dependent).
 * Table and column names that are SQLite keywords (`group`, `order`,
   `table`, `values`, ...) are escaped automatically by the helpers
   (`insert`, `query`, `update`, `delete` and the `columns` list) but not
@@ -72,7 +84,8 @@ Future<List<Map<String, Object?>>> pendingTodos(Database db) =>
   the argument for `'hex(blob_column) = ?'`.
 * `ConflictAlgorithm` (on `insert` and `update`): `replace` deletes the
   conflicting row(s) and inserts (upsert by primary/unique key), `ignore`
-  skips the row without error (`insert` then returns 0), `abort` (default),
+  skips the row without error (`insert` then returns 0, but -1 on Android:
+  test `id <= 0`), `abort` (default),
   `fail`, `rollback`. Alternatively catch `DatabaseException` and check
   `isUniqueConstraintError()`.
 
@@ -93,6 +106,19 @@ Future<List<Map<String, Object?>>> pendingTodos(Database db) =>
 * `db.readTransaction(...)` is experimental; on sqflite it is a normal
   transaction that is always rolled back. Use `transaction` unless you are on
   an implementation that documents it.
+* Never run `BEGIN`, `COMMIT`, `ROLLBACK` or `END` with `execute`: the other
+  calls of the app would run inside that transaction, an error leaves it open,
+  and `sqflite_common_ffi_async` refuses the `BEGIN` ("cannot start a
+  transaction within a transaction"). Always `db.transaction()`.
+* To undo part of a transaction, use a savepoint inside it:
+  `txn.execute('SAVEPOINT name')`, `ROLLBACK TO name` (undoes since the
+  savepoint, the transaction stays open), `RELEASE name`. Not outside
+  `transaction()` (on `sqflite_common_ffi_async` the savepoint is released at
+  once). A single failed statement needs none: SQLite already undid it.
+* Some errors make SQLite roll back the whole transaction (`INSERT OR
+  ROLLBACK`, `RAISE(ROLLBACK)`, disk full): the next call on `txn` fails. Do
+  not swallow these errors, `transaction()` would return normally with nothing
+  saved.
 
 ### Batches
 
@@ -109,7 +135,7 @@ Future<List<Map<String, Object?>>> pendingTodos(Database db) =>
   `COMMIT` of the enclosing transaction. Inside `onCreate` / `onUpgrade` the
   same applies.
 * `batch.apply()` runs the statements without a transaction; use `commit()`
-  unless you manage `BEGIN`/`COMMIT` yourself.
+  (or `txn.batch()` in a transaction), never `BEGIN`/`COMMIT` by hand.
 * A batch is a list of statements decided up front; if a later statement
   depends on a query result, use a `transaction` instead.
 
@@ -121,8 +147,9 @@ Future<List<Map<String, Object?>>> pendingTodos(Database db) =>
   that calls `cursor.close()`, or the `queryIterate` / `rawQueryIterate`
   extensions (`SqfliteDatabaseExecutorIterateExt`) whose `onRow` callback
   returns `false` to stop and which close the cursor for you.
-* Rows over roughly 1 MB fail on Android (`CursorWindow`); store big blobs in
-  files and keep a reference in the database.
+* Rows bigger than the Android cursor window (2 MB by default) fail to read
+  (`SQLiteBlobTooBigException`); store big blobs in files and keep a
+  reference in the database.
 * `SqfliteSqlCommand.query/insert/update/delete/rawQuery/...` builds a
   reusable command (`sql` + `arguments`); run it later with
   `cmd.query(executor)`, `cmd.insert(executor)`, `cmd.iterate(executor,
@@ -135,7 +162,8 @@ Future<List<Map<String, Object?>>> pendingTodos(Database db) =>
   `isDuplicateColumnError([column])`, `isSyntaxError()`,
   `isUniqueConstraintError([field])`, `isNotNullConstraintError([field])`,
   `isOpenFailedError()`, `isDatabaseClosedError()`, `isReadOnlyError()`,
-  `getResultCode()` (extended code on Android, primary code on iOS).
+  `getResultCode()` (extended code, e.g. 2067, on Android, iOS, macOS and
+  ffi).
 * Errors thrown by `openDatabase` are usually thrown by your own callbacks;
   read the message, it contains the failing SQL and arguments.
 
@@ -389,8 +417,13 @@ Future<List<Map<String, Object?>>> safeQuery(Database db) async {
 
 * Using `db` instead of `txn` inside `transaction()`: deadlock, then the
   10 s "database has been locked" warning.
+* `execute('BEGIN')` / `execute('COMMIT')` instead of `db.transaction()`, or a
+  `SAVEPOINT` outside a transaction.
 * `whereArgs: [list]` for an `IN` clause, or `'col = ?'` with `[null]`.
-* Storing `bool`, `DateTime`, `List` or `Map` values directly.
+* Storing `bool`, `DateTime`, `List` (including `List<int>` for a blob) or
+  `Map` values directly.
+* Double quoted string literals in SQL (`VALUES("x")`): use single quotes or,
+  better, arguments.
 * Mutating a row map returned by `query` (read-only) instead of copying it.
 * Expecting `batch.commit()` in a transaction to be visible outside before the
   transaction commits, or expecting `apply()` to be atomic.
@@ -403,5 +436,7 @@ Future<List<Map<String, Object?>>> safeQuery(Database db) async {
 
 See [references/sql.md](references/sql.md) for the escaped keyword list, the
 supported-type table, `escapeName`/`unescapeName`, `SqfliteSqlCommand`
-factories and the `sqlite_master` recipes. Opening and migrating: see the
+factories and the `sqlite_master` recipes. Savepoints and the differences
+between the implementations:
+[doc/transactions.md](https://github.com/tekartik/sqflite/blob/master/sqflite/doc/transactions.md). Opening and migrating: see the
 `sqflite-open-database` skill.

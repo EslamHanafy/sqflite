@@ -62,13 +62,25 @@ void run(SqfliteTestContext context) {
         step1.complete();
 
         await step2.future;
-        try {
-          await db
-              .rawQuery('SELECT COUNT(*) FROM Test')
-              .timeout(const Duration(seconds: 1));
-          throw 'should fail';
-        } catch (e) {
-          expect(e is TimeoutException, true);
+        if (context.supportsConcurrentRead) {
+          // Not blocked by the transaction, its insert not visible yet.
+          expect(
+            utils.firstIntValue(
+              await db
+                  .rawQuery('SELECT COUNT(*) FROM Test')
+                  .timeout(const Duration(seconds: 1)),
+            ),
+            0,
+          );
+        } else {
+          try {
+            await db
+                .rawQuery('SELECT COUNT(*) FROM Test')
+                .timeout(const Duration(seconds: 1));
+            throw 'should fail';
+          } catch (e) {
+            expect(e is TimeoutException, true);
+          }
         }
 
         step3.complete();
@@ -118,13 +130,25 @@ void run(SqfliteTestContext context) {
         step1.complete();
 
         await step2.future;
-        try {
-          await db
-              .rawQuery('SELECT COUNT(*) FROM Test')
-              .timeout(const Duration(seconds: 1));
-          throw 'should fail';
-        } catch (e) {
-          expect(e is TimeoutException, true);
+        if (context.supportsConcurrentRead) {
+          // Not blocked by the transaction, its insert not visible yet.
+          expect(
+            utils.firstIntValue(
+              await db
+                  .rawQuery('SELECT COUNT(*) FROM Test')
+                  .timeout(const Duration(seconds: 1)),
+            ),
+            0,
+          );
+        } else {
+          try {
+            await db
+                .rawQuery('SELECT COUNT(*) FROM Test')
+                .timeout(const Duration(seconds: 1));
+            throw 'should fail';
+          } catch (e) {
+            expect(e is TimeoutException, true);
+          }
         }
 
         step3.complete();
@@ -607,6 +631,66 @@ void run(SqfliteTestContext context) {
       } finally {
         await db.close();
       }
+    }, skip: !context.supportsForeignKeysPragma);
+
+    group('failed rollback', () {
+      // The action ends the transaction itself, so the ROLLBACK ending the
+      // transaction fails ('no transaction is active'): the action's own
+      // error or result must reach the caller, not this ROLLBACK error.
+      Future<Database> openTestDb(String name) async {
+        var path = await context.initDeleteDb(name);
+        return factory.openDatabase(
+          path,
+          options: OpenDatabaseOptions(
+            version: 1,
+            onCreate: (db, version) async {
+              await db.execute('CREATE TABLE Test (id INTEGER PRIMARY KEY)');
+            },
+          ),
+        );
+      }
+
+      test('action error kept', () async {
+        var db = await openTestDb('failed_rollback_action_error.db');
+        try {
+          try {
+            await db.transaction<void>((txn) async {
+              await txn.insert('Test', {'id': 1});
+              await txn.execute('ROLLBACK');
+              throw StateError('action');
+            });
+            fail('should fail');
+          } on StateError catch (e) {
+            expect(e.message, 'action');
+          }
+          expect(await db.query('Test'), isEmpty);
+          // The database is still usable.
+          await db
+              .transaction((txn) async {
+                await txn.insert('Test', {'id': 2});
+              })
+              .timeout(const Duration(seconds: 10));
+          expect(await db.query('Test'), [
+            {'id': 2},
+          ]);
+        } finally {
+          await db.close();
+        }
+      });
+
+      test('readTransaction result kept', () async {
+        var db = await openTestDb('failed_rollback_read_result.db');
+        try {
+          var result = await db.readTransaction((txn) async {
+            await txn.execute('ROLLBACK');
+            return 42;
+          });
+          expect(result, 42);
+          expect(await db.query('Test'), isEmpty);
+        } finally {
+          await db.close();
+        }
+      });
     });
 
     group('failed commit (busy)', () {
@@ -631,6 +715,13 @@ void run(SqfliteTestContext context) {
         var db = await factory.openDatabase(path);
         Database? reader;
         try {
+          var journalMode = (await db.rawQuery(
+            'PRAGMA journal_mode',
+          )).first.values.first;
+          if ('$journalMode'.toLowerCase() == 'wal') {
+            markTestSkipped('WAL journal mode: a reader does not block COMMIT');
+            return;
+          }
           await db.execute(
             'CREATE TABLE Test (id INTEGER PRIMARY KEY, name TEXT)',
           );
@@ -770,10 +861,299 @@ void run(SqfliteTestContext context) {
           await writer?.close();
           await db.close();
         }
-      });
+        // null, never false: a test's own skip false overrides the skip of its
+        // group (the plugin ran it).
+      }, skip: context.supportsManualTransaction ? null : 'manual BEGIN');
       // Multiple connections on the same file, native plugins (default busy
       // timeouts, BEGIN on a read-only connection) not verified.
     }, skip: context.isPlugin || !context.supportsMultipleInstances);
+
+    group('savepoint', () {
+      const timeout = Duration(seconds: 10);
+
+      /// A database with a single row (id 1).
+      Future<Database> openTestDb(String path) => factory.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          version: 1,
+          onCreate: (db, version) async {
+            await db.execute('CREATE TABLE Test (id INTEGER PRIMARY KEY)');
+            await db.insert('Test', {'id': 1});
+          },
+        ),
+      );
+
+      Future<void> insert(DatabaseExecutor executor, int id) =>
+          executor.insert('Test', {'id': id}).timeout(timeout);
+
+      Future<List<int>> getIds(DatabaseExecutor executor) async => [
+        for (var row
+            in await executor.query('Test', orderBy: 'id').timeout(timeout))
+          row['id'] as int,
+      ];
+
+      Future<DatabaseException> getException(Future<void> future) async {
+        try {
+          await future.timeout(timeout);
+        } on DatabaseException catch (e) {
+          return e;
+        }
+        fail('should fail');
+      }
+
+      /// In a transaction: row 2 and 4 are written before and after the
+      /// savepoint, row 3 is removed by the rollback to the savepoint.
+      Future<void> writeWithSavepoint(DatabaseExecutor executor) async {
+        await insert(executor, 2);
+        await executor.execute('SAVEPOINT sp');
+        await insert(executor, 3);
+        expect(await getIds(executor), [1, 2, 3]);
+        await executor.execute('ROLLBACK TO sp');
+        expect(await getIds(executor), [1, 2]);
+        await insert(executor, 4);
+        await executor.execute('RELEASE sp');
+        await insert(executor, 5);
+        expect(await getIds(executor), [1, 2, 4, 5]);
+      }
+
+      test('transaction commit', () async {
+        var path = await context.initDeleteDb('savepoint_txn_commit.db');
+        var db = await openTestDb(path);
+        try {
+          await db.transaction(writeWithSavepoint);
+          expect(await getIds(db), [1, 2, 4, 5]);
+        } finally {
+          await db.close();
+        }
+      });
+
+      test('transaction rollback', () async {
+        var path = await context.initDeleteDb('savepoint_txn_rollback.db');
+        var db = await openTestDb(path);
+        try {
+          await expectLater(
+            db.transaction((txn) async {
+              await writeWithSavepoint(txn);
+              throw _MyException();
+            }),
+            throwsA(isA<_MyException>()),
+          );
+          expect(await getIds(db), [1]);
+        } finally {
+          await db.close();
+        }
+      });
+
+      test('rollback to syntax', () async {
+        var path = await context.initDeleteDb('savepoint_syntax.db');
+        var db = await openTestDb(path);
+        try {
+          await db.transaction((txn) async {
+            await insert(txn, 2);
+            await txn.execute('SAVEPOINT sp');
+            for (var sql in [
+              'ROLLBACK TO sp',
+              'ROLLBACK TO SAVEPOINT sp',
+              'ROLLBACK TRANSACTION TO SAVEPOINT sp',
+              ' rollback\nto\tsp',
+            ]) {
+              await insert(txn, 3);
+              await txn.execute(sql);
+              expect(await getIds(txn), [1, 2], reason: sql);
+            }
+          });
+          expect(await getIds(db), [1, 2]);
+        } finally {
+          await db.close();
+        }
+      });
+
+      test('manual transaction commit', () async {
+        var path = await context.initDeleteDb('savepoint_manual_commit.db');
+        var db = await openTestDb(path);
+        try {
+          await db.execute('BEGIN');
+          await writeWithSavepoint(db);
+          await db.execute('COMMIT');
+          expect(await getIds(db), [1, 2, 4, 5]);
+        } finally {
+          await db.close();
+        }
+      }, skip: !context.supportsManualTransaction);
+
+      test('manual transaction rollback', () async {
+        var path = await context.initDeleteDb('savepoint_manual_rollback.db');
+        var db = await openTestDb(path);
+        try {
+          await db.execute('BEGIN');
+          await writeWithSavepoint(db);
+          await db.execute('ROLLBACK');
+          expect(await getIds(db), [1]);
+        } finally {
+          await db.close();
+        }
+      }, skip: !context.supportsManualTransaction);
+
+      test('manual transaction closed without commit', () async {
+        var path = await context.initDeleteDb('savepoint_manual_close.db');
+        var db = await openTestDb(path);
+        try {
+          await db.execute('BEGIN');
+          await writeWithSavepoint(db);
+          await db.close();
+
+          db = await openTestDb(path);
+          expect(await getIds(db), [1]);
+        } finally {
+          await db.close();
+        }
+      }, skip: !context.supportsManualTransaction);
+
+      // The two bare SAVEPOINT tests below rely, on Android, on the defaults
+      // (WAL off, one worker thread): an outermost SAVEPOINT is not detected
+      // as entering a transaction, so the database is not pinned to a worker
+      // thread, and with WAL on a SELECT could go to another connection and
+      // miss the uncommitted rows.
+      test('no transaction', () async {
+        // The outermost savepoint starts a transaction, its RELEASE commits.
+        var path = await context.initDeleteDb('savepoint_no_txn.db');
+        var db = await openTestDb(path);
+        try {
+          await db.execute('SAVEPOINT sp');
+          await insert(db, 2);
+          await db.execute('ROLLBACK TO sp');
+          expect(await getIds(db), [1]);
+          await insert(db, 3);
+          await db.execute('RELEASE sp');
+          // The savepoint is gone.
+          var exception = await getException(db.execute('ROLLBACK TO sp'));
+          expect(exception.toString(), contains('no such savepoint: sp'));
+          await db.close();
+
+          db = await openTestDb(path);
+          expect(await getIds(db), [1, 3]);
+        } finally {
+          await db.close();
+        }
+      }, skip: !context.supportsManualTransaction);
+
+      test('no transaction closed without release', () async {
+        // ROLLBACK TO does not end the transaction of the outermost savepoint.
+        var path = await context.initDeleteDb('savepoint_no_txn_close.db');
+        var db = await openTestDb(path);
+        try {
+          await db.execute('SAVEPOINT sp');
+          await insert(db, 2);
+          await db.execute('ROLLBACK TO sp');
+          await insert(db, 3);
+          expect(await getIds(db), [1, 3]);
+          await db.close();
+
+          db = await openTestDb(path);
+          expect(await getIds(db), [1]);
+        } finally {
+          await db.close();
+        }
+      }, skip: !context.supportsManualTransaction);
+
+      Future<void> rollbackToUnknown(DatabaseExecutor executor) async {
+        await insert(executor, 2);
+        var exception = await getException(
+          executor.execute('ROLLBACK TO unknown'),
+        );
+        expect(exception.toString(), contains('no such savepoint: unknown'));
+        // Nothing is rolled back.
+        expect(await getIds(executor), [1, 2]);
+        await insert(executor, 3);
+      }
+
+      test('transaction unknown savepoint', () async {
+        var path = await context.initDeleteDb('savepoint_txn_unknown.db');
+        var db = await openTestDb(path);
+        try {
+          await db.transaction(rollbackToUnknown);
+          expect(await getIds(db), [1, 2, 3]);
+          // Still a transaction after the error.
+          await db.delete('Test', where: 'id > 1');
+          await expectLater(
+            db.transaction((txn) async {
+              await rollbackToUnknown(txn);
+              throw _MyException();
+            }),
+            throwsA(isA<_MyException>()),
+          );
+          expect(await getIds(db), [1]);
+        } finally {
+          await db.close();
+        }
+      });
+
+      test('manual transaction unknown savepoint', () async {
+        var path = await context.initDeleteDb('savepoint_manual_unknown.db');
+        var db = await openTestDb(path);
+        try {
+          await db.execute('BEGIN');
+          await rollbackToUnknown(db);
+          await db.execute('ROLLBACK');
+          expect(await getIds(db), [1]);
+        } finally {
+          await db.close();
+        }
+      }, skip: !context.supportsManualTransaction);
+
+      test('transaction rolled back by SQLite', () async {
+        var path = await context.initDeleteDb('savepoint_txn_or_rollback.db');
+        var db = await openTestDb(path);
+        try {
+          await db.transaction((txn) async {
+            await insert(txn, 2);
+            await txn.execute('SAVEPOINT sp');
+            await txn.execute('ROLLBACK TO sp');
+            // SQLite rolls back the whole transaction.
+            var exception = await getException(
+              txn.execute('INSERT OR ROLLBACK INTO Test (id) VALUES (1)'),
+            );
+            expect(exception.isUniqueConstraintError(), isTrue);
+            // The transaction is closed, this must not be saved.
+            exception = await getException(insert(txn, 3));
+            expect(exception.toString(), contains('transaction_closed'));
+          });
+          expect(await getIds(db), [1]);
+          // The database is still usable.
+          await db.transaction((txn) => insert(txn, 4)).timeout(timeout);
+          expect(await getIds(db), [1, 4]);
+        } finally {
+          await db.close();
+        }
+        // sqlite_async (ffi_async) does not report transaction_closed yet.
+      }, skip: !context.supportsTransactionClosedDetection);
+
+      test('manual transaction rolled back by SQLite', () async {
+        var path = await context.initDeleteDb(
+          'savepoint_manual_or_rollback.db',
+        );
+        var db = await openTestDb(path);
+        try {
+          await db.execute('BEGIN');
+          await insert(db, 2);
+          await db.execute('SAVEPOINT sp');
+          await db.execute('ROLLBACK TO sp');
+          // SQLite rolls back the whole transaction.
+          var exception = await getException(
+            db.execute('INSERT OR ROLLBACK INTO Test (id) VALUES (1)'),
+          );
+          expect(exception.isUniqueConstraintError(), isTrue);
+          expect(await getIds(db), [1]);
+          // Nothing to commit anymore.
+          await getException(db.execute('COMMIT'));
+          // The database is still usable.
+          await db.transaction((txn) => insert(txn, 4)).timeout(timeout);
+          expect(await getIds(db), [1, 4]);
+        } finally {
+          await db.close();
+        }
+      }, skip: !context.supportsManualTransaction);
+    });
 
     test('throw in transaction', () async {
       var path = await context.initDeleteDb('throw_in_transaction.db');

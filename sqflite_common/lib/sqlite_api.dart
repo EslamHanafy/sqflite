@@ -26,6 +26,10 @@ export 'package:sqflite_common/src/constant.dart'
 export 'package:sqflite_common/src/database_executor_iterate_ext.dart'
     show SqfliteDatabaseExecutorIterateExt, SqfliteCursorRowCallback;
 export 'package:sqflite_common/src/database_ext.dart' show SqfliteDatabaseExt;
+export 'package:sqflite_common/src/database_factory_default_open_options.dart'
+    show
+        DefaultOpenDatabaseOptions,
+        SqfliteDatabaseFactoryDefaultOpenOptionsExtension;
 export 'package:sqflite_common/src/database_factory_sandbox.dart'
     show SqfliteDatabaseFactorySandboxExtension;
 export 'package:sqflite_common/src/exception.dart' show DatabaseException;
@@ -36,57 +40,110 @@ export 'package:sqflite_common/src/sql_command.dart'
 export 'package:sqflite_common/src/sql_command_executor_ext.dart'
     show SqfliteSqlCommandExecutorExt;
 
-/// Basic databases operations
+/// Basic databases operations: open, delete, check if a database exists.
+///
+/// Implementations:
+/// * `sqflite` (Flutter, Android/iOS/macOS): the global `databaseFactory`,
+///   set by the plugin.
+/// * `sqflite_common_ffi` (Windows/Linux/macOS, Dart VM, unit tests):
+///   `databaseFactoryFfi`, after calling `sqfliteFfiInit()`.
+/// * `sqflite_common_ffi_web` (web): `databaseFactoryFfiWeb`.
+///
+/// Platform independent code should take a [DatabaseFactory] as a parameter
+/// rather than using the global `databaseFactory`.
 abstract class DatabaseFactory {
   /// Open a database at [path] with the given [OpenDatabaseOptions]`options`
   ///
+  /// A relative [path] is relative to [getDatabasesPath]. Open a database once
+  /// and keep the returned [Database], see [OpenDatabaseOptions.new] for the
+  /// options and the callbacks.
+  ///
+  /// ```dart
+  /// var path = join(await factory.getDatabasesPath(), 'demo.db');
+  /// var db = await factory.openDatabase(
+  ///   path,
+  ///   options: OpenDatabaseOptions(
+  ///     version: 1,
+  ///     onCreate: (db, version) async {
+  ///       // When creating the db, create the table
+  ///       await db.execute(
+  ///         'CREATE TABLE Test (id INTEGER PRIMARY KEY, name TEXT, value INTEGER, num REAL)',
+  ///       );
+  ///     },
+  ///   ),
+  /// );
   /// ```
-  ///   var databasesPath = await getDatabasesPath();
-  ///   String path = join(databasesPath, 'demo.db');
-  ///   Database database = await openDatabase(path, version: 1,
-  ///       onCreate: (Database db, int version) async {
-  ///     // When creating the db, create the table
-  ///     await db.execute(
-  ///         'CREATE TABLE Test (id INTEGER PRIMARY KEY, name TEXT, value INTEGER, num REAL)');
-  ///   });
-  ///```
   /// Notice, `join` is a part of the [path](https://pub.dev/packages/path) package
   Future<Database> openDatabase(String path, {OpenDatabaseOptions? options});
 
   /// Get the default databases location path.
   ///
-  /// When using sqfliteFactory:
+  /// A relative path given to [openDatabase] is relative to this location.
+  ///
+  /// When using sqflite (Flutter plugin):
   /// * On Android, it is typically `data/data/<package_name>/databases`
   /// * On iOS and MacOS, it is the Documents directory
   ///
-  /// For other implementation (ffi), the location is a default location
-  /// that makes mainly sense for debug/testing and you'd better rely on a
-  /// custom strategy using package such as `path_provider`.
+  /// With `sqflite_common_ffi`, it is `.dart_tool/sqflite_common_ffi/databases`
+  /// in the current directory: fine for tests and scripts, but an
+  /// application should use its own location (for example from the
+  /// `path_provider` package), absolute paths or [setDatabasesPath].
+  ///
+  /// With `sqflite_common_ffi_web`, it is `/`: on the web a path is only a
+  /// name.
   Future<String> getDatabasesPath();
 
-  /// Set the default databases location path
+  /// Set the default databases location path.
+  ///
+  /// Call it before opening any database, typically in `main()`.
   Future<void> setDatabasesPath(String path);
 
   /// Delete a database if it exists
+  ///
+  /// The open instance of [path] is dropped and its `-wal`, `-shm` and
+  /// `-journal` files are deleted too. [path] cannot be empty.
   Future<void> deleteDatabase(String path);
 
   /// Check if a database exists
   Future<bool> databaseExists(String path);
 
   /// Write database bytes.
+  ///
+  /// Only the main database file is written: close the database first and
+  /// call [deleteDatabase] before, so that the `-wal`, `-shm` or `-journal`
+  /// file of the database it replaces (left there by an app killed in
+  /// write-ahead logging mode or during a transaction) is not replayed by
+  /// SQLite over the new content at the next open.
   Future<void> writeDatabaseBytes(String path, Uint8List bytes);
 
   /// Read database bytes.
+  ///
+  /// Only the main database file is read: close the database first (or
+  /// checkpoint it, `PRAGMA wal_checkpoint(TRUNCATE)`), otherwise the last
+  /// commits still in its `-wal` file (write-ahead logging mode) are missing.
   Future<Uint8List> readDatabaseBytes(String path);
 }
 
 /// Common API for [Database] and [Transaction] to execute SQL commands
+///
+/// Each method runs a single SQL statement. Pass values as arguments
+/// (`?` placeholders with `arguments` or `whereArgs`), never by string
+/// interpolation in the SQL. Supported value types are `int`, `num`,
+/// `String`, `Uint8List` and `null` (store a `bool` as 0/1, a `DateTime` as
+/// an `int` or a `String`).
+///
+/// Inside [Database.transaction], use the [Transaction] object, never the
+/// [Database] (deadlock).
 abstract class DatabaseExecutor {
   /// Executes a single SQL statement with no return value.
   ///
   /// You cannot have multiple statements (separated by `;` or by line), as this
   /// is not supported.
-  /// i.e. you cannot create 2 tables for example.
+  /// i.e. you cannot create 2 tables for example. Nothing refuses it: the
+  /// plugins (Android, iOS, macOS) run the first statement only, while ffi
+  /// runs them all without arguments (the first one only with arguments), so
+  /// a unit test on ffi can pass where the app fails. Use one [execute] per
+  /// statement, or a [Batch].
   ///
   /// ```
   ///   await db.execute(
@@ -96,12 +153,18 @@ abstract class DatabaseExecutor {
 
   /// Executes a raw SQL INSERT query and returns the last inserted row ID.
   ///
-  /// ```
+  /// ```dart
   /// int id1 = await database.rawInsert(
-  ///   'INSERT INTO Test(name, value, num) VALUES("some name", 1234, 456.789)');
+  ///   "INSERT INTO Test(name, value, num) VALUES('some name', 1234, 456.789)",
+  /// );
+  /// int id2 = await database.rawInsert(
+  ///   'INSERT INTO Test(name, value, num) VALUES(?, ?, ?)',
+  ///   ['another name', 12345678, 3.1416],
+  /// );
   /// ```
   ///
-  /// 0 could be returned for some specific conflict algorithms if not inserted.
+  /// When a conflict algorithm ([ConflictAlgorithm.ignore]) skips the insert,
+  /// the id returned is `0`, but `-1` on Android: test `id <= 0`.
   Future<int> rawInsert(String sql, [List<Object?>? arguments]);
 
   /// This method helps insert a map of [values]
@@ -120,7 +183,8 @@ abstract class DatabaseExecutor {
   ///    );
   /// ```
   ///
-  /// 0 could be returned for some specific conflict algorithms if not inserted.
+  /// When a conflict algorithm ([ConflictAlgorithm.ignore]) skips the insert,
+  /// the id returned is `0`, but `-1` on Android: test `id <= 0`.
   Future<int> insert(
     String table,
     Map<String, Object?> values, {
@@ -181,8 +245,13 @@ abstract class DatabaseExecutor {
   /// Executes a raw SQL SELECT query and returns a list
   /// of the rows that were found.
   ///
-  /// ```
-  /// List<Map> list = await database.rawQuery('SELECT * FROM Test');
+  /// The result list and its maps are read-only, copy them to modify them.
+  ///
+  /// ```dart
+  /// var list = await database.rawQuery(
+  ///   'SELECT * FROM Test WHERE name = ?',
+  ///   ['some name'],
+  /// );
   /// ```
   Future<List<Map<String, Object?>>> rawQuery(
     String sql, [
@@ -303,11 +372,19 @@ abstract class DatabaseExecutor {
   Database get database;
 }
 
-/// Database transaction
-/// to use during a transaction
+/// Database transaction, given to the [Database.transaction] callback.
+///
+/// Inside the callback, run every statement on the transaction object, not
+/// on the [Database]: a call on the [Database] waits for the transaction to
+/// end and deadlocks.
 abstract class Transaction implements DatabaseExecutor {}
 
 /// Database to send sql commands, created during [openDatabase]
+///
+/// Open a database once and keep this object for the lifetime of the
+/// application (or until [close] is called). By default (single instance), a
+/// new open of the same path returns the same object and [close] closes it
+/// for every holder.
 abstract class Database implements DatabaseExecutor {
   /// The path of the database
   String get path;
@@ -315,10 +392,16 @@ abstract class Database implements DatabaseExecutor {
   /// Close the database. Cannot be accessed anymore
   Future<void> close();
 
+  /// Runs [action] in a transaction.
+  ///
+  /// The transaction is committed when [action] completes and rolled back
+  /// when it throws (the error is then rethrown). Return a value from
+  /// [action] to get it as the result.
+  ///
   /// Calls in action must only be done using the transaction object
   /// using the database will trigger a dead-lock.
   ///
-  /// ```
+  /// ```dart
   /// await database.transaction((txn) async {
   ///   // Ok
   ///   await txn.execute('CREATE TABLE Test1 (id INTEGER PRIMARY KEY)');
@@ -333,7 +416,11 @@ abstract class Database implements DatabaseExecutor {
     bool? exclusive,
   });
 
-  /// Read-only transaction (experimental, for now only supported in async_sqlite, use a normal transaction otherwise)
+  /// Read-only transaction (experimental).
+  ///
+  /// It runs concurrently with other reads with `sqflite_common_ffi_async`
+  /// only. Elsewhere it is a normal transaction rolled back at the end: its
+  /// writes are discarded, without an error.
   Future<T> readTransaction<T>(Future<T> Function(Transaction txn) action);
 
   /// Tell if the database is open, returns false once close has been called
@@ -421,7 +508,7 @@ const OnDatabaseVersionChangeFn onDatabaseDowngradeDelete =
     __onDatabaseDowngradeDelete;
 
 /// Options for opening the database
-/// see [openDatabase] for details
+/// see [OpenDatabaseOptions.new] and [openDatabase] for details
 abstract class OpenDatabaseOptions {
   /// Open the database at a given path
   ///
@@ -434,7 +521,7 @@ abstract class OpenDatabaseOptions {
   ///
   /// 1. [onConfigure]
   /// 2. [onCreate] or [onUpgrade] or [onDowngrade]
-  /// 5. [onOpen]
+  /// 3. [onOpen]
   ///
   /// [onConfigure] is the first callback invoked when opening the database. It
   /// allows you to perform database initialization such as enabling foreign keys
@@ -443,11 +530,19 @@ abstract class OpenDatabaseOptions {
   /// If [version] is specified, [onCreate], [onUpgrade], and [onDowngrade] can
   /// be called. These functions are mutually exclusive — only one of them can be
   /// called depending on the context, although they can all be specified to
-  /// cover multiple scenarios
+  /// cover multiple scenarios. They run in a transaction: use the database they
+  /// receive directly (do not start a transaction) and await every call. The
+  /// new version is saved when the callback completes.
   ///
-  /// [onCreate] is called if the database did not exist prior to calling
-  /// [openDatabase]. You can use the opportunity to create the required tables
-  /// in the database according to your schema
+  /// [onCreate] is called when the database has no version yet (its
+  /// `user_version` is 0): a database that did not exist prior to calling
+  /// [openDatabase], or an existing file never opened with a [version] (a
+  /// database shipped as an asset or written by another tool: create its
+  /// tables with `IF NOT EXISTS` or set its `user_version` when building it).
+  /// You can use the opportunity to create the required tables in the
+  /// database according to your schema. It is not called for a database that
+  /// has a version: a schema change needs a new [version] handled in
+  /// [onUpgrade].
   ///
   /// [onUpgrade] is called if either of the following conditions are met:
   ///
@@ -462,20 +557,34 @@ abstract class OpenDatabaseOptions {
   /// [onDowngrade] is called only when [version] is lower than the last database
   /// version. This is a rare case and should only come up if a newer version of
   /// your code has created a database that is then interacted with by an older
-  /// version of your code. You should try to avoid this scenario
+  /// version of your code. You should try to avoid this scenario. Without
+  /// [onDowngrade] the open succeeds and the lower version is saved: back on
+  /// the newer code, [onUpgrade] replays the migrations over a schema that
+  /// already has them (and usually fails). Pass [onDatabaseVersionChangeError]
+  /// to refuse the open, or [onDatabaseDowngradeDelete] to start again.
   ///
   /// [onOpen] is the last optional callback to be invoked. It is called after
   /// the database version has been set and before [openDatabase] returns
   ///
-  /// When [readOnly] (false by default) is true, all other parameters are
-  /// ignored and the database is opened as-is
+  /// When [readOnly] (false by default) is true, the database is opened in
+  /// read-only mode: the file must exist and any write fails. The other
+  /// parameters are not ignored: [onConfigure] and [onOpen] are still called,
+  /// and if [version] is specified and differs from the version of the
+  /// database, the migration callback is called and saving the new version
+  /// fails, making the open fail. Don't specify [version] for a read-only
+  /// database.
   ///
   /// When [singleInstance] is true (the default), a single database instance is
   /// returned for a given path. Subsequent calls to [openDatabase] with the
   /// same path will return the same instance, and will discard all other
-  /// parameters such as callbacks for that invocation. You could set it to
-  /// false for in memory database (it is forced to false for `:memory:` path)
-  /// but not for uri.
+  /// parameters such as callbacks for that invocation. Closing the database
+  /// closes it for every holder.
+  ///
+  /// This also applies to the in-memory database ([inMemoryDatabasePath],
+  /// `:memory:`): opening it again without closing it returns the same
+  /// instance (same data); once closed, the next open gives a new empty
+  /// database. Set [singleInstance] to false to get a new private in-memory
+  /// database at each open. Don't set it to false for a `file:` uri.
   ///
   /// On the web (`sqflite_common_ffi_web`), [singleInstance] must be true
   /// for a persistent database, multiple connections to the same database
@@ -539,16 +648,22 @@ abstract class OpenDatabaseOptions {
 
   /// Called when the database is downgraded.
   ///
-  /// Use [onDatabaseDowngradeDelete] for re-creating the database
+  /// Use [onDatabaseDowngradeDelete] for re-creating the database, or
+  /// [onDatabaseVersionChangeError] to refuse the open. When null, the open
+  /// succeeds and the lower version is saved.
   OnDatabaseVersionChangeFn? get onDowngrade;
 
   /// Called after all other callbacks have been called.
   OnDatabaseOpenFn? get onOpen;
 
-  /// Open the database in read-only mode (no callback called).
+  /// Open the database in read-only mode.
+  ///
+  /// [onConfigure] and [onOpen] are still called, see
+  /// [OpenDatabaseOptions.new].
   bool get readOnly;
 
-  /// The existing single-instance (hot-restart)
+  /// True (the default) to share a single [Database] instance per path
+  /// (including [inMemoryDatabasePath]), see [OpenDatabaseOptions.new].
   bool get singleInstance;
 }
 
@@ -557,12 +672,16 @@ abstract class OpenDatabaseOptions {
 /// methods for adding operation. None of the operation will be
 /// executed (or visible locally) until commit() is called.
 ///
-/// ```
-/// batch = db.batch();
+/// Inside a transaction, create the batch from the [Transaction]
+/// (`txn.batch()`), it is then committed with the transaction.
+///
+/// ```dart
+/// var batch = db.batch();
 /// batch.insert('Test', {'name': 'item'});
 /// batch.update('Test', {'name': 'new_item'}, where: 'name = ?', whereArgs: ['item']);
 /// batch.delete('Test', where: 'name = ?', whereArgs: ['item']);
-/// results = await batch.commit();
+/// // One result per operation: [insertedId, updateCount, deleteCount]
+/// var results = await batch.commit();
 /// ```
 abstract class Batch {
   /// Commits all of the operations in this batch as a single atomic unit
@@ -578,7 +697,9 @@ abstract class Batch {
   /// During [OpenDatabaseOptions.onCreate], [OpenDatabaseOptions.onUpgrade],
   /// [OpenDatabaseOptions.onDowngrade] (we are already in a transaction) or if
   /// the batch was created in a transaction it will only be commited when
-  /// the transaction is commited ([exclusive] is not used then).
+  /// the transaction is commited. [exclusive] must not be set for a batch
+  /// created in a transaction (an [ArgumentError] is thrown); it is ignored
+  /// during the open callbacks.
   ///
   /// Otherwise, sqflite will start a transaction to commit this batch. In rare
   /// cases where you don't need an atomic operation, or where you are manually

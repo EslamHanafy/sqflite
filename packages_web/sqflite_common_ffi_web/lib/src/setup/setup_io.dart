@@ -224,10 +224,23 @@ extension SetupContextExt on SetupContext {
 
       var wasmFile = join(out, options.sqlite3WasmFilename ?? sqlite3WasmFile);
       if (!options.noSqlite3Wasm) {
-        var uri = sqlite3WasmReleaseUri;
+        // --sqlite3-wasm-url, the release matching sqlite3 by default.
+        var uri = options.sqlite3WasmUri;
         _log('Fetching: $uri');
         var wasmBytes = await readBytes(uri);
         await File(wasmFile).writeAsBytes(wasmBytes);
+      }
+      // --sqlite3mc, or fetched before: a wasm must match the worker, keep it
+      // up to date.
+      var mcWasmFile = join(out, sqlite3mcWasmFile);
+      var fetchMcWasm =
+          options.sqlite3mc ||
+          (!options.noSqlite3Wasm && File(mcWasmFile).existsSync());
+      if (fetchMcWasm) {
+        var uri = options.sqlite3mcWasmUri;
+        _log('Fetching: $uri');
+        var wasmBytes = await readBytes(uri);
+        await File(mcWasmFile).writeAsBytes(wasmBytes);
       }
 
       _log(
@@ -235,6 +248,11 @@ extension SetupContextExt on SetupContext {
       );
       if (!options.noSqlite3Wasm) {
         _log('created: $wasmFile (${File(wasmFile).statSync().size} bytes)');
+      }
+      if (fetchMcWasm) {
+        _log(
+          'created: $mcWasmFile (${File(mcWasmFile).statSync().size} bytes)',
+        );
       }
     }
   }

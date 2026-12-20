@@ -4,18 +4,27 @@ As sqflite does not do any parsing of SQL commands, its usage is similar to
 the usage on the native iOS and Android platform so you can refer to their 
 respective documentation as well as the generic sqlite documentation:
 - Android: https://developer.android.com/training/data-storage/sqlite
-- iOS (FMDB): https://github.com/ccgus/fmdb
 - sqlite: https://www.sqlite.org/index.html
 
-The API is relatively close to the Android one. For performance and compatibility reason, 
-cursors are not supported at this time.
+The API is relatively close to the Android one. A query returns all its rows at once; for
+large results, read them by pages with a cursor (`queryCursor`, `rawQueryCursor`, or
+`queryIterate`), see [iterating through results](https://github.com/tekartik/sqflite/blob/master/sqflite_common/doc/sqflite_iterate.md).
 
 It is impossible here to make a full documentation of SQL. Only basic information is given
 and common pitfalls.
 
 ## Basic usage
 
-All methods run a single SQL statement. Statements separated by `;` are not supported.
+All methods run a single SQL statement. Statements separated by `;` are not supported
+and not refused: the plugins (Android, iOS, macOS) run the first one only, while
+`sqflite_common_ffi` runs them all (the first one only when there are arguments), so a
+unit test on ffi can pass where the app fails. Use one `execute` per statement, or a batch.
+
+In SQL, string literals use single quotes (`'my text'`), double quotes are for
+table and column names (`"group"`). The SQLite bundled with `sqflite_common_ffi`
+(desktop, tests) rejects double quoted string literals.
+
+Values should not be put in the SQL string, use parameters (see [Parameters](#parameters)).
 
 ### execute
 
@@ -54,7 +63,7 @@ list.add(<String, Object?>{'name': 'some data'});
 ```
 ```dart
 // This works
-list = List.from(list)
+list = List.of(list);
 list.add(<String, Object?>{'name': 'some data'});
 ```
 
@@ -66,7 +75,7 @@ map['name'] = 'other';
 ```
 ```dart
 // This works
-map = Map.from(map);
+map = Map<String, Object?>.of(map);
 map['name'] = 'other';
 ```
 
@@ -128,17 +137,20 @@ await db.transaction((txn) async {
 * When an error is thrown during a transaction, the action is cancelled right away and previous commands in the transaction are reverted,
 * No other concurrent modification on the database (even from an outside process) can happen during a transaction,
 * The inner part of the transaction is called only once, it is up to the developer to handle a try-again loop - assuming it can succeed at some point.
+* Never run `BEGIN`, `COMMIT` or `ROLLBACK` yourself with `execute`, use `transaction`. To undo part of a transaction, use a savepoint inside it: see [transactions and savepoints](transactions.md).
 
 ## Parameters
 
-When providing a raw SQL statement, you should not attempt to "sanitize" any values. Instead, you
+When providing a raw SQL statement, you should not attempt to "sanitize" any values or to
+put them in the SQL string using string interpolation (`'... WHERE name = \'$name\''`):
+it breaks when the value contains a quote and allows SQL injection. Instead, you
 should use the standard SQLite binding syntax:
 
 ```dart
 // good
-int recordId = await db.rawInsert('INSERT INTO my_table(name, year) VALUES (?, ?)', ['my_name', 2019]);
+var recordId = await db.rawInsert('INSERT INTO my_table(name, year) VALUES (?, ?)', [name, year]);
 // bad
-int recordId = await db.rawInsert("INSERT INTO my_table(name, year) VALUES ('my_name', 2019)");
+var recordId = await db.rawInsert("INSERT INTO my_table(name, year) VALUES ('$name', $year)");
 ```
 
 The `?` character is recognized by SQLite as a placeholder for a value to be inserted.
@@ -146,7 +158,7 @@ The `?` character is recognized by SQLite as a placeholder for a value to be ins
 The number of `?` characters must match the number of arguments. Arguments types must be in the list of 
 [supported types](supported_types.md).
 
-Particulary, lists (expect for blob content) are not supported. A common mistake is to expect to use `IN (?)` and give a list
+Particularly, lists (except for blob content, a `Uint8List`) are not supported. A common mistake is to expect to use `IN (?)` and give a list
 of values. This does not work. Instead you should list each argument one by one:
 
 ```dart
@@ -177,8 +189,7 @@ expect(
     [{'item1': 3, 'item2': 4, 'sum': 7}]);
 ```
 
-Be aware that Android binds argument as String. While it works in most cases (in where args), in the example above, the result
- will be `[{'item1': '3', 'item2': '4', 'sum': 7}]);`. We might consider inlining num in the future.
+Arguments keep their type (`int`, `num`, `String`, `Uint8List`, `null`) on every platform.
 
 
 ## NULL value
@@ -214,11 +225,11 @@ SQLite has a [`sqlite_master`](https://www.sqlite.org/faq.html#q7) table that st
 
 ```dart
 Future<bool> tableExists(DatabaseExecutor db, String table) async {
-  var count = firstIntValue(await db.query('sqlite_master',
+  var count = Sqflite.firstIntValue(await db.query('sqlite_master',
       columns: ['COUNT(*)'],
       where: 'type = ? AND name = ?',
       whereArgs: ['table', table]));
-  return count > 0;
+  return (count ?? 0) > 0;
 }
 ```
 

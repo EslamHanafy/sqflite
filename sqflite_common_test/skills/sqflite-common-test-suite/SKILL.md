@@ -10,7 +10,10 @@ description: >-
   type_test, exception_test, doc_test, wal_test walTests,
   sqflite_protocol_test), the capability flags supportsUri, supportsDeadLock,
   supportsWithoutRowId, supportsConcurrentRead, supportsMultipleInstances,
-  strict, isPlugin, and databaseFactoryMock.
+  strict, isPlugin, the flags of what an implementation cannot do
+  (supportsForeignKeysPragma, supportsInvokeMethod, supportsManualTransaction,
+  supportsMultipleStatements, supportsLockWarning, supportsOnDowngradeDelete,
+  supportsTransactionClosedDetection), and databaseFactoryMock.
 ---
 
 # Shared sqflite test suite (sqflite_common_test)
@@ -31,8 +34,9 @@ transactions, types, exceptions, WAL, protocol) in the calling test file.
         path: sqflite_common_test
       version: '>=0.3.0'
   ```
-  It pulls `sqflite_common`, `sqflite_common_ffi`, `test`, `path` and
-  `synchronized`.
+  It pulls `sqflite_common`, `test`, `path` and `synchronized`, not the
+  implementation under test: add it too (for example `sqflite_common_ffi`,
+  only a dev dependency of the suite itself).
 * Two imports are enough for the common case:
   `package:sqflite_common_test/sqflite_test.dart` (the context types) and
   `package:sqflite_common_test/all_test.dart` (the whole suite). Import
@@ -55,6 +59,24 @@ transactions, types, exceptions, WAL, protocol) in the calling test file.
   * `supportsRecoveredInTransaction` (`false`): native android/ios/macos only.
   * `strict` (`true`): the implementation rejects loosely typed queries.
   * `isPlugin` (`false`): true only for the native `sqflite` plugin factory.
+* What an implementation cannot do has its own flag, named after it, `true`
+  by default (override it with `false`; `sqflite_common_ffi_async` sets them
+  all): `supportsForeignKeysPragma` (`PRAGMA foreign_keys = ON` in
+  `onConfigure`), `supportsInvokeMethod` (the sqflite method protocol, which
+  the protocol, service and logger tests intercept),
+  `supportsManualTransaction` (`BEGIN` run by `execute`, ended by a later
+  call), `supportsMultipleStatements` (several statements in one `execute`),
+  `supportsLockWarning` (a database call made from a transaction action waits
+  for it, told by `utils.setLockWarningInfo`; otherwise the test checks that
+  it fails at once), `supportsOnDowngradeDelete`
+  (`onDatabaseDowngradeDelete`), `supportsTransactionClosedDetection` (a
+  `transaction_closed` error once SQLite ended the transaction by itself).
+  Add a new one the same way, never reuse a flag that happens to single an
+  implementation out.
+* A test in a skipped group: its own `skip` is `null` when it should run,
+  never `false` (`skip: flag ? null : 'reason'`). package:test lets a test's
+  `skip: false` override its group's skip: the plugin ran `failed commit
+  (busy) failed begin`, its lock left behind timed out the next tests.
   `isWeb`, `isAndroid`, `isIOS`, `isMacOS`, `isLinux`, `isWindows` come from
   the mixins; do not override them.
 * Always call the implementation initializer before `run()` (for ffi:

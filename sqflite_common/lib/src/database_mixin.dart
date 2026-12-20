@@ -881,7 +881,7 @@ mixin SqfliteDatabaseMixin implements SqfliteDatabase {
           if (txn.successful == true) {
             try {
               await txnExecute<dynamic>(txn, 'COMMIT', null);
-            } catch (_) {
+            } catch (e, st) {
               // A failed COMMIT (SQLITE_BUSY, deferred foreign key violation...)
               // can leave the transaction open, roll it back so that it does
               // not block the next calls.
@@ -892,10 +892,22 @@ mixin SqfliteDatabaseMixin implements SqfliteDatabase {
                   // Already rolled back by SQLite
                 }
               }
-              rethrow;
+              // Not `rethrow`: after the nested try/catch above, dart2wasm
+              // (Dart 3.10 to 3.15 at least) traps on a `rethrow`: the
+              // returned future never completes (the transaction and the
+              // database lock were stuck) and the microtask queue stops.
+              // https://github.com/dart-lang/sdk/issues/64892
+              Error.throwWithStackTrace(e, st);
             }
           } else {
-            await txnExecute<dynamic>(txn, 'ROLLBACK', null);
+            try {
+              await txnExecute<dynamic>(txn, 'ROLLBACK', null);
+            } catch (_) {
+              // Already rolled back (by SQLite, by the action itself) or the
+              // database was closed: the transaction is gone either way.
+              // Keep the action's own error (or the readTransaction result),
+              // a ROLLBACK error thrown here would replace it.
+            }
           }
         } finally {
           txn.closed = true;
@@ -940,7 +952,12 @@ mixin SqfliteDatabaseMixin implements SqfliteDatabase {
   ///
   /// id does not run any callback calls
   Future<int> openDatabase() async {
-    final params = <String, Object?>{paramPath: path};
+    final options = this.options;
+    final params = <String, Object?>{
+      // The arguments of the implementation first: never over ours.
+      if (options is SqfliteOpenDatabaseOptions) ...?options.extraOpenArguments,
+      paramPath: path,
+    };
     if (readOnly) {
       params[paramReadOnly] = true;
     }
@@ -1070,6 +1087,16 @@ mixin SqfliteDatabaseMixin implements SqfliteDatabase {
       if (options.version == 0) {
         throw ArgumentError('version cannot be set to 0 in openDatabase');
       }
+      // Stored in PRAGMA user_version, a signed 32 bits integer: a bigger
+      // value is not kept (onCreate would run at every open). A negative
+      // version is still accepted (it is stored as is).
+      if (options.version! > 0x7FFFFFFF) {
+        throw ArgumentError.value(
+          options.version,
+          'version',
+          'must be at most 2147483647 (a 32 bits integer)',
+        );
+      }
     } else {
       if (options.onCreate != null) {
         throw ArgumentError('onCreate must be null if no version is specified');
@@ -1089,8 +1116,11 @@ mixin SqfliteDatabaseMixin implements SqfliteDatabase {
     var databaseId = await openDatabase();
 
     try {
+      // Never modify the caller options, they could be reused for another
+      // open.
+      var onDowngrade = options.onDowngrade;
       // Special on downgrade delete database
-      if (options.onDowngrade == onDatabaseDowngradeDelete) {
+      if (onDowngrade == onDatabaseDowngradeDelete) {
         // Downgrading will delete the database and open it again
         Future<void> onDatabaseDowngradeDoDelete(
           Database database,
@@ -1134,8 +1164,7 @@ mixin SqfliteDatabaseMixin implements SqfliteDatabase {
           }
         }
 
-        (options as SqfliteOpenDatabaseOptions).onDowngrade =
-            onDatabaseDowngradeDoDelete;
+        onDowngrade = onDatabaseDowngradeDoDelete;
       }
 
       id = databaseId;
@@ -1171,12 +1200,8 @@ mixin SqfliteDatabaseMixin implements SqfliteDatabase {
                   await options.onUpgrade!(this, oldVersion, options.version!);
                 }
               } else if (options.version! < oldVersion) {
-                if (options.onDowngrade != null) {
-                  await options.onDowngrade!(
-                    this,
-                    oldVersion,
-                    options.version!,
-                  );
+                if (onDowngrade != null) {
+                  await onDowngrade(this, oldVersion, options.version!);
                   // Check and reuse transaction if if needed
                   // in case downgrade delete was called
                   if (openTransaction!.transactionId != txn.transactionId) {
